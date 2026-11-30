@@ -48,11 +48,11 @@ that.
   lists, an animated preview strip that plays whichever one you point at, an
   on/off pair, a 0–255 brightness slider, and the animation interval. The
   tab is hidden on laptops without a ledbar. Needs asusctl 6.3.9+.
-- **Fan** — a master "Custom Fan Curves" switch, a per-profile curve editor
-  (curves are stored per power profile, so you pick which profile you are
-  tuning), draggable curves per fan (CPU/GPU, plus Mid on laptops with a third
-  fan) with the live RPM and temperature for that fan alongside, and a
-  one-click reset.
+- **Fan** — a master "Custom Fan Curves" switch, per-profile curve previews
+  with live RPM and temperature, one-click presets (**MacBook**, **Silent**,
+  **Balanced**, **Max Cooling**), a fullscreen curve editor (`OverlayWindow`)
+  with `20–100 °C` scaling, labelled control points (`P1–P8`), keyboard/stepper
+  fine-tuning, and a per-profile reset.
 - **Advanced** — firmware power limits (PL1/PL2, GPU dynamic boost, GPU temp
   target) with ranges read from the firmware and a "Defaults" button that
   replays the values `asusctl` reports as default. Each control appears only
@@ -128,6 +128,32 @@ first, then the middle, then the whole bar. Hazard was alternating blocks when
 bands actually spread outwards from the centre. If you own one of these
 laptops, checking a guessed mode and correcting its entry is the single most
 useful contribution to this tab.
+
+### Fan curves
+
+Clicking **Edit fullscreen** (or any fan curve preview on the Fan tab) opens a
+fullscreen `OverlayWindow` editor covering `20–100 °C` × `0–100%`. Each of the
+eight firmware control points (`P1`–`P8`) is labelled with its thermal role
+both on the chart and in the side inspector, and can be adjusted by dragging,
+using the `−`/`+` steppers, or pressing arrow keys (`Shift` for ±5, `1–8` to
+select a point, `Esc` to close).
+
+Four built-in presets (**MacBook**, **Silent**, **Balanced**, **Max Cooling**)
+write tuned CPU and GPU curves (plus Mid on three-fan models) and enable custom
+curves for the selected profile in one click:
+
+- **MacBook** — zero-RPM fanless up to ~58 °C (CPU) / ~56 °C (GPU), whisper
+  entry at 15–16%, gentle surge-free ramp across 64–80 °C, and full 100%
+  cooling near throttling (`95 °C` CPU / `88 °C` GPU).
+- **Silent** — zero-RPM at idle with a lower peak fan ceiling under load.
+- **Balanced** — early gentle airflow for a cooler chassis.
+- **Max Cooling** — aggressive early ramp for gaming and sustained boost.
+
+Because `asusd` rejects curves whose temperatures or speeds are not
+monotonically non-decreasing, moving a point smoothly pushes neighbours to keep
+every commit valid. Per-profile reset calls `xyz.ljones.FanCurves.SetCurvesToDefaults`
+for the selected profile directly (on `asusctl` 6.x, `fan-curve --default`
+resets only the currently active profile).
 
 ### CPU boost
 

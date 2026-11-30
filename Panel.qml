@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Services.UPower
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -12,133 +13,152 @@ Panel {
     ipcTarget: "io.github.moneytosms.asus"
     manageIpc: false
 
+    Commons.Translations {
+        id: strings
+        directory: Qt.resolvedUrl("i18n")
+    }
+
     // Hosts like the Plugin Drawer set this to their own bar button so a
     // hidden/collapsed widget's panel still opens under the right icon
     // instead of the (invisible, off-bar) button this plugin owns itself.
     property var anchorItem: null
 
-    // Reusable draggable fan-curve editor. Shows a temp/speed line with
-    // draggable points; commits the whole curve via onCommit(points) on
-    // release, and offers a per-fan reset via onReset(). Points never leave
-    // [30,100]c / [0,100]% and stay ordered by temp — see Model.moveFanPoint.
-    component FanCurveEditor: Column {
-        id: editor
+    // Compact fan-curve preview shown inside the bar popup. Clicking the graph
+    // or the Edit button opens the fullscreen FanCurveOverlay where points can
+    // be dragged smoothly with full labels and fine-tuning controls.
+    component FanCurvePreview: Column {
+        id: preview
         property var points: []
         property bool enabledState: false
+        property int liveTemp: -1
         property color accent: "#44cc44"
         property color foreground: "white"
         property string fontFamily: "monospace"
-        property bool interactive: true
-        signal commit(var points)
-        signal reset()
+        property string editLabel: "Edit"
+        property string editTip: "Open fullscreen fan curve editor."
+        signal editRequested()
 
         width: parent ? parent.width : 0
         spacing: Style.space(4)
 
         Rectangle {
             width: parent.width
-            height: Style.space(64)
+            height: Style.space(72)
             radius: Style.cornerRadius
-            color: Qt.rgba(editor.foreground.r, editor.foreground.g, editor.foreground.b, 0.04)
-            opacity: editor.interactive ? 1 : 0.4
+            color: previewMouse.containsMouse
+                ? Qt.rgba(preview.foreground.r, preview.foreground.g, preview.foreground.b, 0.08)
+                : Qt.rgba(preview.foreground.r, preview.foreground.g, preview.foreground.b, 0.04)
+            border.width: 1
+            border.color: previewMouse.containsMouse
+                ? Qt.rgba(preview.accent.r, preview.accent.g, preview.accent.b, 0.55)
+                : Qt.rgba(preview.foreground.r, preview.foreground.g, preview.foreground.b, 0.08)
 
             Canvas {
                 id: canvas
                 anchors.fill: parent
-                anchors.margins: Style.space(6)
+                anchors.margins: Style.space(8)
                 renderStrategy: Canvas.Immediate
+
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
 
                 onPaint: {
                     var ctx = getContext("2d")
                     ctx.reset()
-                    if (editor.points.length < 2) return
+                    var pts = preview.points || []
                     var w = width, h = height
-                    ctx.strokeStyle = Qt.rgba(editor.foreground.r, editor.foreground.g, editor.foreground.b, 0.6)
-                    ctx.lineWidth = 2
+                    if (pts.length < 2 || w <= 0 || h <= 0) return
+
+                    function px(t) { return (t - Model.FAN_TEMP_MIN) / (Model.FAN_TEMP_MAX - Model.FAN_TEMP_MIN) * w }
+                    function py(s) { return h - (s / 100) * h }
+
+                    var ac = preview.accent
+                    var fg = preview.foreground
+                    var active = preview.enabledState
+
+                    // Subtle reference grid
+                    ctx.strokeStyle = "rgba(" + Math.round(fg.r * 255) + "," + Math.round(fg.g * 255) + "," + Math.round(fg.b * 255) + ",0.08)"
+                    ctx.lineWidth = 1
+                    for (var s = 25; s <= 75; s += 25) {
+                        var gy = Math.round(py(s)) + 0.5
+                        ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke()
+                    }
+
+                    // Translucent fill under curve
+                    ctx.fillStyle = "rgba(" + Math.round(ac.r * 255) + "," + Math.round(ac.g * 255) + "," + Math.round(ac.b * 255) + "," + (active ? "0.18)" : "0.08)")
                     ctx.beginPath()
-                    for (var i = 0; i < editor.points.length; i++) {
-                        var px = (editor.points[i].temp - 30) / 70 * w
-                        var py = h - (editor.points[i].speed / 100) * h
-                        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py)
+                    ctx.moveTo(0, h)
+                    ctx.lineTo(0, py(pts[0].speed))
+                    for (var i = 0; i < pts.length; i++) ctx.lineTo(px(pts[i].temp), py(pts[i].speed))
+                    ctx.lineTo(w, py(pts[pts.length - 1].speed))
+                    ctx.lineTo(w, h)
+                    ctx.closePath()
+                    ctx.fill()
+
+                    // Curve polyline
+                    ctx.strokeStyle = active ? ac : Qt.rgba(fg.r, fg.g, fg.b, 0.5)
+                    ctx.lineWidth = 2
+                    ctx.lineJoin = "round"
+                    ctx.beginPath()
+                    for (var j = 0; j < pts.length; j++) {
+                        if (j === 0) ctx.moveTo(px(pts[j].temp), py(pts[j].speed))
+                        else ctx.lineTo(px(pts[j].temp), py(pts[j].speed))
                     }
                     ctx.stroke()
-                }
 
-                Connections { target: editor; function onPointsChanged() { canvas.requestPaint() } }
+                    // Live temperature vertical marker
+                    if (preview.liveTemp >= Model.FAN_TEMP_MIN && preview.liveTemp <= Model.FAN_TEMP_MAX) {
+                        var lx = px(preview.liveTemp)
+                        ctx.strokeStyle = "rgba(255, 200, 80, 0.65)"
+                        ctx.lineWidth = 1
+                        ctx.beginPath(); ctx.moveTo(lx, 0); ctx.lineTo(lx, h); ctx.stroke()
+                    }
 
-                Repeater {
-                    model: editor.points
-                    Rectangle {
-                        id: handle
-                        required property var modelData
-                        required property int index
-                        width: Style.space(10); height: Style.space(10); radius: Style.space(5)
-                        color: editor.enabledState ? editor.accent : Qt.rgba(editor.foreground.r, editor.foreground.g, editor.foreground.b, 0.4)
-                        border.width: 1
-                        border.color: Qt.rgba(0, 0, 0, 0.3)
-                        x: (modelData.temp - 30) / 70 * canvas.width - width / 2
-                        y: canvas.height - (modelData.speed / 100) * canvas.height - height / 2
-
-                        MouseArea {
-                            anchors.fill: parent
-                            anchors.margins: -Style.space(4)
-                            enabled: editor.interactive
-                            cursorShape: Qt.PointingHandCursor
-                            drag.target: handle
-                            drag.axis: Drag.XAndYAxis
-                            drag.minimumX: -handle.width / 2
-                            drag.maximumX: canvas.width - handle.width / 2
-                            drag.minimumY: -handle.height / 2
-                            drag.maximumY: canvas.height - handle.height / 2
-                            onPositionChanged: {
-                                if (!drag.active) return
-                                var temp = (handle.x + handle.width / 2) / canvas.width * 70 + 30
-                                var speed = (1 - (handle.y + handle.height / 2) / canvas.height) * 100
-                                editor.points = Model.moveFanPoint(editor.points, index, temp, speed)
-                            }
-                            onReleased: editor.commit(editor.points)
-                        }
+                    // Point dots
+                    for (var k = 0; k < pts.length; k++) {
+                        ctx.beginPath()
+                        ctx.arc(px(pts[k].temp), py(pts[k].speed), 3, 0, Math.PI * 2)
+                        ctx.fillStyle = active ? ac : Qt.rgba(fg.r, fg.g, fg.b, 0.55)
+                        ctx.fill()
                     }
                 }
+
+                Connections {
+                    target: preview
+                    function onPointsChanged() { canvas.requestPaint() }
+                    function onEnabledStateChanged() { canvas.requestPaint() }
+                    function onLiveTempChanged() { canvas.requestPaint() }
+                }
             }
 
-            // Sits under the handles so it never eats a drag, and explains the
-            // axes — the graph has no room for labelled ones.
             MouseArea {
-                id: curveHelp
+                id: previewMouse
                 anchors.fill: parent
-                z: -1
                 hoverEnabled: true
-                acceptedButtons: Qt.NoButton
+                cursorShape: Qt.PointingHandCursor
+                onClicked: preview.editRequested()
             }
             PanelToolTip {
-                visible: curveHelp.containsMouse
-                text: "Fan curve: temperature (30–100 °C) left to right,\nfan speed (0–100%) bottom to top.\nDrag a point to change it."
+                visible: previewMouse.containsMouse
+                text: preview.editTip
             }
 
             Text {
-                anchors.bottom: parent.bottom; anchors.right: parent.right; anchors.margins: Style.space(2)
-                text: editor.points.length + " pts"
-                color: Qt.darker(editor.foreground, 1.6)
-                font.family: editor.fontFamily
-                font.pixelSize: 8
+                textFormat: Text.PlainText
+                anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.margins: Style.space(4)
+                text: Model.FAN_TEMP_MIN + "–" + Model.FAN_TEMP_MAX + "°C"
+                color: Qt.darker(preview.foreground, 1.6)
+                font.family: preview.fontFamily
+                font.pixelSize: 9
             }
-        }
-
-        Row {
-            width: parent.width
-            Item { width: parent.width - resetBtn.width; height: 1 }
-            Button {
-                id: resetBtn
-                text: "Reset"
-                tooltipText: "Restore this profile's default fan curves."
-                fontSize: Style.font.caption
-                foreground: editor.foreground
-                fontFamily: editor.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY
-                bordered: true
-                onClicked: editor.reset()
+            Text {
+                textFormat: Text.PlainText
+                anchors.bottom: parent.bottom; anchors.right: parent.right; anchors.margins: Style.space(4)
+                text: preview.points.length + " pts · " + preview.editLabel + " ↗"
+                color: previewMouse.containsMouse ? preview.accent : Qt.darker(preview.foreground, 1.5)
+                font.family: preview.fontFamily
+                font.pixelSize: 9
+                font.bold: previewMouse.containsMouse
             }
         }
     }
@@ -290,11 +310,24 @@ Panel {
     property var cpuFanPoints: []
     property var gpuFanPoints: []
     property var midFanPoints: []
+    // Fullscreen fan curve editor state
+    property bool fanEditorOpen: false
+    property string fanEditorFan: "cpu"
+    property string fanError: ""
+    property string fanStatus: ""
+    property var fanCmdQueue: []
+    property bool fanRefreshQueued: false
+    readonly property string activeFanPreset: Model.matchFanPreset(cpuFanPoints, gpuFanPoints)
     // Which profile's curves the Fan tab is editing. asusctl stores one curve
     // set per power profile, so — like G-Helper — the editor targets a chosen
     // profile rather than silently always writing the active one.
     property string fanEditProfile: ""
     readonly property string fanProfile: fanEditProfile || currentProfile || "Balanced"
+    onFanProfileChanged: {
+        fanError = ""
+        fanStatus = ""
+        if (asusctlAvailable && supported.hasFanCurve) refreshFanCurves()
+    }
 
     // Armoury — armourySupported gates each Advanced control per-model, since
     // `asusctl armoury list` only reports attributes the running laptop
@@ -355,7 +388,7 @@ Panel {
         if (!armouryProc.running) armouryProc.running = true
         if (!monitorProc.running) monitorProc.running = true
         if (hyprmoncfgAvailable && !hyprmoncfgProc.running) hyprmoncfgProc.running = true
-        if (supported.hasFanCurve) { if (!fanDetailProc.running) fanDetailProc.running = true }
+        if (supported.hasFanCurve) refreshFanCurves()
     }
 
     function setBoost(on) { if (!boost.available || !boost.helper || boostActionProc.running) return; boostError = ""; boost = { available: true, enabled: on, helper: true }; boostActionProc.command = Model.boostCommand(on); boostActionProc.running = true }
@@ -400,21 +433,88 @@ Panel {
     function setSlashBrightness(v) { if (!supported.hasSlash) return; slashBrightness = Model.clamp(Math.round(v), 0, 255); actionProc.command = Model.slashBrightnessCommand(slashBrightness); actionProc.running = true }
     function setSlashInterval(v) { if (!supported.hasSlash) return; slashInterval = Model.clamp(Math.round(v), 0, 5); actionProc.command = Model.slashIntervalCommand(slashInterval); actionProc.running = true }
 
-    // Fan curves — every write is gated on profileLoaded so an action never
-    // silently lands on the wrong (hardcoded "Balanced") profile because the
-    // real active profile hadn't loaded yet. This was the root cause of fan
-    // controls appearing to "not work sometimes".
-    function toggleFanCurves() { if (!supported.hasFanCurve || !profileLoaded) return; var n = !fanCurveEnabled; actionProc.command = ["asusctl", "fan-curve", "--mod-profile", fanProfile, "--enable-fan-curves", n ? "true" : "false"]; actionProc.running = true }
-    function toggleCpuFan() { if (!profileLoaded) return; var n = !cpuFanEnabled; actionProc.command = ["asusctl", "fan-curve", "--mod-profile", fanProfile, "--enable-fan-curve", n ? "true" : "false", "--fan", "cpu"]; actionProc.running = true }
-    function toggleGpuFan() { if (!profileLoaded) return; var n = !gpuFanEnabled; actionProc.command = ["asusctl", "fan-curve", "--mod-profile", fanProfile, "--enable-fan-curve", n ? "true" : "false", "--fan", "gpu"]; actionProc.running = true }
-    function toggleMidFan() { if (!profileLoaded || !hasMidFan) return; var n = !midFanEnabled; actionProc.command = ["asusctl", "fan-curve", "--mod-profile", fanProfile, "--enable-fan-curve", n ? "true" : "false", "--fan", "mid"]; actionProc.running = true }
-    function resetFanCurves() { if (!profileLoaded) return; actionProc.command = ["asusctl", "fan-curve", "--mod-profile", fanProfile, "--default"]; actionProc.running = true }
-    function applyFanCurve(fan, points) {
-        if (!profileLoaded || actionProc.running) return
-        actionProc.command = ["asusctl", "fan-curve", "--mod-profile", fanProfile, "--fan", fan, "--data", Model.serializeFanPoints(points)]
-        actionProc.running = true
+    // Fan curves — dedicated process queue so drags and toggles are never
+    // dropped behind unrelated actionProc calls, and errors printed by asusctl
+    // (which exits 0 on D-Bus failures) are surfaced directly in the editor.
+    function refreshFanCurves() {
+        if (!asusctlAvailable || !supported.hasFanCurve) return
+        if (fanModProc.running) { fanRefreshQueued = true; return }
+        fanRefreshQueued = false
+        fanModProc.command = ["asusctl", "fan-curve", "--mod-profile", fanProfile]
+        fanModProc.running = true
     }
-    function selectFanProfile(p) { if (!p || p === fanProfile) return; fanEditProfile = p; if (!fanModProc.running) fanModProc.running = true }
+    function openFanEditor(fan) {
+        fanEditorFan = fan || "cpu"
+        fanError = ""
+        fanStatus = ""
+        root.close()
+        fanEditorOpen = true
+        refreshFanCurves()
+    }
+    function closeFanEditor() {
+        fanEditorOpen = false
+    }
+    function runFanCommand(cmd, statusText) {
+        if (!profileLoaded) return
+        fanError = ""
+        var entry = { cmd: cmd, status: statusText || "" }
+        if (fanActionProc.running) {
+            var q = fanCmdQueue.slice()
+            q.push(entry)
+            fanCmdQueue = q
+            return
+        }
+        fanActionProc.statusText = entry.status
+        fanActionProc.command = entry.cmd
+        fanActionProc.running = true
+    }
+    function applyFanPreset(presetId) {
+        if (!profileLoaded) return
+        var preset = Model.fanPresetDef(presetId)
+        if (!preset) return
+        var cpuPts = preset.cpu.map(function(p) { return { temp: p.temp, speed: p.speed } })
+        var gpuPts = preset.gpu.map(function(p) { return { temp: p.temp, speed: p.speed } })
+        cpuFanPoints = cpuPts
+        gpuFanPoints = gpuPts
+        var presetLabel = strings.t("fan.preset." + preset.id + ".label", preset.label)
+        var msg = strings.t("fan.presets.applied", "Preset \"%1\" applied to %2 (CPU + GPU)").arg(presetLabel).arg(fanProfile)
+        runFanCommand(["asusctl", "fan-curve", "--mod-profile", fanProfile, "--fan", "cpu", "--data", Model.serializeFanPoints(cpuPts)], "")
+        runFanCommand(["asusctl", "fan-curve", "--mod-profile", fanProfile, "--fan", "gpu", "--data", Model.serializeFanPoints(gpuPts)], "")
+        if (hasMidFan) {
+            var midPts = preset.mid.map(function(p) { return { temp: p.temp, speed: p.speed } })
+            midFanPoints = midPts
+            runFanCommand(["asusctl", "fan-curve", "--mod-profile", fanProfile, "--fan", "mid", "--data", Model.serializeFanPoints(midPts)], "")
+        }
+        runFanCommand(["asusctl", "fan-curve", "--mod-profile", fanProfile, "--enable-fan-curves", "true"], msg)
+    }
+    function toggleFanCurves() {
+        if (!supported.hasFanCurve || !profileLoaded) return
+        var n = !fanCurveEnabled
+        runFanCommand(["asusctl", "fan-curve", "--mod-profile", fanProfile, "--enable-fan-curves", n ? "true" : "false"], "")
+    }
+    function toggleFan(fan) {
+        if (!profileLoaded) return
+        if (fan === "mid" && !hasMidFan) return
+        var cur = fan === "gpu" ? gpuFanEnabled : (fan === "mid" ? midFanEnabled : cpuFanEnabled)
+        runFanCommand(["asusctl", "fan-curve", "--mod-profile", fanProfile, "--enable-fan-curve", !cur ? "true" : "false", "--fan", fan], "")
+    }
+    function toggleCpuFan() { toggleFan("cpu") }
+    function toggleGpuFan() { toggleFan("gpu") }
+    function toggleMidFan() { toggleFan("mid") }
+    function resetFanCurves() {
+        if (!profileLoaded) return
+        runFanCommand(Model.resetFanCurvesCommand(fanProfile), "")
+    }
+    function applyFanCurve(fan, points) {
+        if (!profileLoaded || !points || points.length === 0) return
+        if (fan === "cpu") cpuFanPoints = points
+        else if (fan === "gpu") gpuFanPoints = points
+        else if (fan === "mid") midFanPoints = points
+        var label = fan === "gpu" ? "GPU" : (fan === "mid" ? "Mid" : "CPU")
+        var msg = strings.t("fan.editor.saved", "Curve applied to %1 (%2)").arg(label).arg(fanProfile)
+        runFanCommand(["asusctl", "fan-curve", "--mod-profile", fanProfile, "--fan", fan, "--data", Model.serializeFanPoints(points)], msg)
+    }
+    function selectFanProfile(p) { if (!p || p === fanProfile) return; fanEditProfile = p }
 
     // asusctl 6.4 stores a written value for the PPT/NVIDIA tuning attributes
     // but only ever applies it once profile tuning is enabled ("PPT config
@@ -1005,98 +1105,154 @@ Panel {
                 // ============================================================= FAN TAB
                 Column { visible: root.tabKey === "fan"; width: parent.width; spacing: Style.space(10)
 
-                    Row { width: parent.width
-                        Text { text: "CUSTOM FAN CURVES"; color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.subtitle; font.bold: true; anchors.verticalCenter: parent.verticalCenter; width: parent.width - masterSw.width - resetAllBtn.width - Style.space(16) }
+                    Row { width: parent.width; spacing: Style.space(6)
+                        Text { textFormat: Text.PlainText; text: strings.t("fan.tab.title", "CUSTOM FAN CURVES"); color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.subtitle; font.bold: true; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter; width: Math.max(0, parent.width - masterSw.width - resetAllBtn.width - Style.space(12)) }
                         Rectangle { id: masterSw; width: Style.space(48); height: Style.space(20); radius: Style.space(10); anchors.verticalCenter: parent.verticalCenter; color: root.fanCurveEnabled ? Qt.rgba(0.27, 0.8, 0.27, 0.3) : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08)
                             MouseArea { id: masterSwMouse; anchors.fill: parent; hoverEnabled: true; enabled: root.profileLoaded; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleFanCurves() }
-                            PanelToolTip { visible: masterSwMouse.containsMouse; text: "Master switch for custom fan curves.\nOff means the firmware's own curves run instead." }
-                            Text { text: root.fanCurveEnabled ? "ON" : "OFF"; color: root.fanCurveEnabled ? "#44cc44" : Qt.darker(root.bar.foreground, 1.6); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true; anchors.centerIn: parent }
+                            PanelToolTip { visible: masterSwMouse.containsMouse; text: strings.t("fan.tab.masterTip", "Master switch for custom fan curves.\nOff means the firmware's own curves run instead.") }
+                            Text { textFormat: Text.PlainText; text: root.fanCurveEnabled ? strings.t("fan.editor.on", "ON") : strings.t("fan.editor.off", "OFF"); color: root.fanCurveEnabled ? "#44cc44" : Qt.darker(root.bar.foreground, 1.6); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true; anchors.centerIn: parent }
                         }
-                        Button { id: resetAllBtn; text: "Reset all"; tooltipText: "Restore the firmware's default fan curves\nfor the profile selected below."; fontSize: Style.font.caption; foreground: root.bar.foreground; fontFamily: root.bar.fontFamily; horizontalPadding: Style.spacing.controlPaddingX; verticalPadding: Style.spacing.controlPaddingY; bordered: true; anchors.verticalCenter: parent.verticalCenter; anchors.leftMargin: Style.space(6); onClicked: root.resetFanCurves() }
+                        Button { id: resetAllBtn; text: strings.t("fan.tab.resetShort", "Reset"); tooltipText: strings.t("fan.editor.resetTip", "Restore firmware default curves for the selected profile."); fontSize: Style.font.caption; foreground: root.bar.foreground; fontFamily: root.bar.fontFamily; horizontalPadding: Style.spacing.controlPaddingX; verticalPadding: Style.spacing.controlPaddingY; bordered: true; anchors.verticalCenter: parent.verticalCenter; onClicked: root.resetFanCurves() }
                     }
-                    Text { visible: !root.fanCurveEnabled; width: parent.width; text: "Turn this on to enable per-fan custom curves below."; wrapMode: Text.WordWrap; color: Qt.darker(root.bar.foreground, 1.4); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption }
+                    Text { textFormat: Text.PlainText; visible: root.fanError !== ""; width: parent.width; text: root.fanError; wrapMode: Text.WordWrap; color: "#ff6b6b"; font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption }
 
                     // Curves are stored per power profile. Editing whichever
                     // profile is active is rarely what you want when tuning,
                     // so the target is picked explicitly here.
                     Column { width: parent.width; spacing: Style.space(4)
-                        Text { text: "Editing curves for"; color: Qt.darker(root.bar.foreground, 1.4); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
+                        Text { textFormat: Text.PlainText; text: strings.t("fan.tab.editingFor", "Editing curves for"); color: Qt.darker(root.bar.foreground, 1.4); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
                         Row { id: fpRow; width: parent.width; spacing: Style.space(4); readonly property real cw: root.profiles.length > 0 ? (width - spacing * (root.profiles.length - 1)) / root.profiles.length : 0
                             Repeater { model: root.profiles
-                                Button { required property var modelData; width: fpRow.cw; text: String(modelData) + (root.currentProfile === modelData ? " •" : ""); tooltipText: "Edit the fan curves stored for the " + modelData + " profile." + (root.currentProfile === modelData ? "\nThis is the profile currently active (•)." : "\nChanges apply when you switch to that profile."); fontSize: Style.font.caption; foreground: root.bar.foreground; fontFamily: root.bar.fontFamily; horizontalPadding: Style.spacing.controlPaddingX; verticalPadding: Style.spacing.controlPaddingY; bordered: true; active: root.fanProfile === modelData; onClicked: root.selectFanProfile(String(modelData)) }
+                                Button {
+                                    required property var modelData
+                                    width: fpRow.cw
+                                    text: String(modelData) + (root.currentProfile === modelData ? " •" : "")
+                                    tooltipText: (root.currentProfile === modelData
+                                        ? strings.t("fan.tab.profileTipActive", "Edit the fan curves stored for the %1 profile.\nThis is the profile currently active (•).")
+                                        : strings.t("fan.tab.profileTipInactive", "Edit the fan curves stored for the %1 profile.\nChanges apply when you switch to that profile.")
+                                    ).arg(String(modelData))
+                                    fontSize: Style.font.caption
+                                    foreground: root.bar.foreground
+                                    fontFamily: root.bar.fontFamily
+                                    horizontalPadding: Style.spacing.controlPaddingX
+                                    verticalPadding: Style.spacing.controlPaddingY
+                                    bordered: true
+                                    active: root.fanProfile === modelData
+                                    onClicked: root.selectFanProfile(String(modelData))
+                                }
                             }
                         }
                     }
 
-                    // CPU Fan
-                    Column { width: parent.width; spacing: Style.space(4); opacity: root.fanCurveEnabled ? 1 : 0.5
-                        Row { width: parent.width; spacing: Style.space(8)
-                            Rectangle { width: Style.space(12); height: Style.space(12); radius: Style.space(6); color: root.cpuFanEnabled ? "#44cc44" : "#666"; anchors.verticalCenter: parent.verticalCenter }
-                            Text { text: "CPU Fan"; color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.bodySmall; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
-                            Text { text: Model.fmtRpm(root.sensors.fanCpu) + "   " + Model.fmtTemp(root.sensors.cpuTemp); color: Qt.darker(root.bar.foreground, 1.5); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter; horizontalAlignment: Text.AlignRight; width: parent.width - Style.space(12) - Style.space(48) - Style.space(70) }
-                            Rectangle { width: Style.space(48); height: Style.space(20); radius: Style.space(10); color: root.cpuFanEnabled ? Qt.rgba(0.27, 0.8, 0.27, 0.3) : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08); anchors.verticalCenter: parent.verticalCenter
-                                MouseArea { id: cpuSwMouse; anchors.fill: parent; hoverEnabled: true; enabled: root.fanCurveEnabled; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleCpuFan() }
-                                PanelToolTip { visible: cpuSwMouse.containsMouse; text: "Use the custom curve below for the CPU fan." }
-                                Text { text: root.cpuFanEnabled ? "ON" : "OFF"; color: root.cpuFanEnabled ? "#44cc44" : Qt.darker(root.bar.foreground, 1.6); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true; anchors.centerIn: parent }
+                    // Quick curve presets (2x2 grid so longer localized labels never clip in the 360px popup)
+                    Column { width: parent.width; spacing: Style.space(4)
+                        Text { textFormat: Text.PlainText; text: strings.t("fan.presets.label", "Presets"); color: Qt.darker(root.bar.foreground, 1.4); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
+                        Grid { id: presetGrid; width: parent.width; columns: 2; spacing: Style.space(4); readonly property real cw: (width - spacing) / 2
+                            Repeater { model: Model.FAN_CURVE_PRESETS
+                                Button {
+                                    required property var modelData
+                                    width: presetGrid.cw
+                                    text: strings.t("fan.preset." + modelData.id + ".label", modelData.label)
+                                    tooltipText: strings.t("fan.preset." + modelData.id + ".desc", modelData.desc)
+                                    fontSize: Style.font.caption
+                                    foreground: root.activeFanPreset === modelData.id ? "#44cc44" : root.bar.foreground
+                                    fontFamily: root.bar.fontFamily
+                                    horizontalPadding: Style.spacing.controlPaddingX
+                                    verticalPadding: Style.spacing.controlPaddingY
+                                    bordered: true
+                                    active: root.activeFanPreset === modelData.id
+                                    onClicked: root.applyFanPreset(modelData.id)
+                                }
                             }
                         }
-                        FanCurveEditor {
+                    }
+
+                    // Primary button to open the fullscreen editor directly
+                    Button {
+                        width: parent.width
+                        text: strings.t("fan.editor.open", "Edit fullscreen") + " ↗"
+                        tooltipText: strings.t("fan.editor.openTip", "Open the fullscreen fan curve editor with point descriptions and fine tuning.")
+                        fontSize: Style.font.bodySmall
+                        foreground: root.bar.foreground
+                        fontFamily: root.bar.fontFamily
+                        horizontalPadding: Style.spacing.controlPaddingX
+                        verticalPadding: Style.space(6)
+                        bordered: true
+                        active: true
+                        onClicked: root.openFanEditor("cpu")
+                    }
+
+                    // CPU Fan
+                    Column { width: parent.width; spacing: Style.space(4)
+                        Row { width: parent.width; spacing: Style.space(6)
+                            Rectangle { id: cpuDot; width: Style.space(10); height: Style.space(10); radius: Style.space(5); color: root.cpuFanEnabled ? "#44cc44" : "#666"; anchors.verticalCenter: parent.verticalCenter }
+                            Text { id: cpuLbl; textFormat: Text.PlainText; text: strings.t("fan.tab.cpuFan", "CPU Fan"); color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.bodySmall; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                            Text { textFormat: Text.PlainText; text: Model.fmtRpm(root.sensors.fanCpu) + "  " + Model.fmtTemp(root.sensors.cpuTemp); color: Qt.darker(root.bar.foreground, 1.5); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter; horizontalAlignment: Text.AlignRight; width: Math.max(0, parent.width - cpuDot.width - cpuLbl.implicitWidth - cpuSw.width - Style.space(18)) }
+                            Rectangle { id: cpuSw; width: Style.space(48); height: Style.space(20); radius: Style.space(10); color: root.cpuFanEnabled ? Qt.rgba(0.27, 0.8, 0.27, 0.3) : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08); anchors.verticalCenter: parent.verticalCenter
+                                MouseArea { id: cpuSwMouse; anchors.fill: parent; hoverEnabled: true; enabled: root.profileLoaded; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleCpuFan() }
+                                PanelToolTip { visible: cpuSwMouse.containsMouse; text: strings.t("fan.tab.cpuTip", "Use the custom curve below for the CPU fan.") }
+                                Text { textFormat: Text.PlainText; text: root.cpuFanEnabled ? strings.t("fan.editor.on", "ON") : strings.t("fan.editor.off", "OFF"); color: root.cpuFanEnabled ? "#44cc44" : Qt.darker(root.bar.foreground, 1.6); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true; anchors.centerIn: parent }
+                            }
+                        }
+                        FanCurvePreview {
                             width: parent.width
                             points: root.cpuFanPoints
                             enabledState: root.cpuFanEnabled
-                            interactive: root.fanCurveEnabled
+                            liveTemp: root.sensors.cpuTemp
                             accent: "#44cc44"
                             foreground: root.bar.foreground
                             fontFamily: root.bar.fontFamily
-                            onCommit: function(pts) { root.cpuFanPoints = pts; root.applyFanCurve("cpu", pts) }
-                            onReset: root.resetFanCurves()
+                            editLabel: strings.t("fan.editor.openShort", "Edit")
+                            editTip: strings.t("fan.editor.openTip", "Open the fullscreen fan curve editor with point descriptions and fine tuning.")
+                            onEditRequested: root.openFanEditor("cpu")
                         }
                     }
                     // GPU Fan
-                    Column { width: parent.width; spacing: Style.space(4); opacity: root.fanCurveEnabled ? 1 : 0.5
-                        Row { width: parent.width; spacing: Style.space(8)
-                            Rectangle { width: Style.space(12); height: Style.space(12); radius: Style.space(6); color: root.gpuFanEnabled ? "#4488ff" : "#666"; anchors.verticalCenter: parent.verticalCenter }
-                            Text { text: "GPU Fan"; color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.bodySmall; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
-                            Text { text: Model.fmtRpm(root.sensors.fanGpu) + (root.sensors.gpuTemp >= 0 ? "   " + Model.fmtTemp(root.sensors.gpuTemp) : ""); color: Qt.darker(root.bar.foreground, 1.5); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter; horizontalAlignment: Text.AlignRight; width: parent.width - Style.space(12) - Style.space(48) - Style.space(70) }
-                            Rectangle { width: Style.space(48); height: Style.space(20); radius: Style.space(10); color: root.gpuFanEnabled ? Qt.rgba(0.27, 0.53, 1, 0.3) : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08); anchors.verticalCenter: parent.verticalCenter
-                                MouseArea { id: gpuSwMouse; anchors.fill: parent; hoverEnabled: true; enabled: root.fanCurveEnabled; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleGpuFan() }
-                                PanelToolTip { visible: gpuSwMouse.containsMouse; text: "Use the custom curve below for the GPU fan." }
-                                Text { text: root.gpuFanEnabled ? "ON" : "OFF"; color: root.gpuFanEnabled ? "#4488ff" : Qt.darker(root.bar.foreground, 1.6); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true; anchors.centerIn: parent }
+                    Column { width: parent.width; spacing: Style.space(4)
+                        Row { width: parent.width; spacing: Style.space(6)
+                            Rectangle { id: gpuDot; width: Style.space(10); height: Style.space(10); radius: Style.space(5); color: root.gpuFanEnabled ? "#4488ff" : "#666"; anchors.verticalCenter: parent.verticalCenter }
+                            Text { id: gpuLbl; textFormat: Text.PlainText; text: strings.t("fan.tab.gpuFan", "GPU Fan"); color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.bodySmall; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                            Text { textFormat: Text.PlainText; text: Model.fmtRpm(root.sensors.fanGpu) + (root.sensors.gpuTemp >= 0 ? "  " + Model.fmtTemp(root.sensors.gpuTemp) : ""); color: Qt.darker(root.bar.foreground, 1.5); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter; horizontalAlignment: Text.AlignRight; width: Math.max(0, parent.width - gpuDot.width - gpuLbl.implicitWidth - gpuSw.width - Style.space(18)) }
+                            Rectangle { id: gpuSw; width: Style.space(48); height: Style.space(20); radius: Style.space(10); color: root.gpuFanEnabled ? Qt.rgba(0.27, 0.53, 1, 0.3) : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08); anchors.verticalCenter: parent.verticalCenter
+                                MouseArea { id: gpuSwMouse; anchors.fill: parent; hoverEnabled: true; enabled: root.profileLoaded; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleGpuFan() }
+                                PanelToolTip { visible: gpuSwMouse.containsMouse; text: strings.t("fan.tab.gpuTip", "Use the custom curve below for the GPU fan.") }
+                                Text { textFormat: Text.PlainText; text: root.gpuFanEnabled ? strings.t("fan.editor.on", "ON") : strings.t("fan.editor.off", "OFF"); color: root.gpuFanEnabled ? "#4488ff" : Qt.darker(root.bar.foreground, 1.6); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true; anchors.centerIn: parent }
                             }
                         }
-                        FanCurveEditor {
+                        FanCurvePreview {
                             width: parent.width
                             points: root.gpuFanPoints
                             enabledState: root.gpuFanEnabled
-                            interactive: root.fanCurveEnabled
+                            liveTemp: root.sensors.gpuTemp
                             accent: "#4488ff"
                             foreground: root.bar.foreground
                             fontFamily: root.bar.fontFamily
-                            onCommit: function(pts) { root.gpuFanPoints = pts; root.applyFanCurve("gpu", pts) }
-                            onReset: root.resetFanCurves()
+                            editLabel: strings.t("fan.editor.openShort", "Edit")
+                            editTip: strings.t("fan.editor.openTip", "Open the fullscreen fan curve editor with point descriptions and fine tuning.")
+                            onEditRequested: root.openFanEditor("gpu")
                         }
                     }
                     // Mid Fan — only laptops with a third fan report this.
-                    Column { visible: root.hasMidFan; width: parent.width; spacing: Style.space(4); opacity: root.fanCurveEnabled ? 1 : 0.5
-                        Row { width: parent.width; spacing: Style.space(8)
-                            Rectangle { width: Style.space(12); height: Style.space(12); radius: Style.space(6); color: root.midFanEnabled ? "#cc9944" : "#666"; anchors.verticalCenter: parent.verticalCenter }
-                            Text { text: "Mid Fan"; color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.bodySmall; font.bold: true; anchors.verticalCenter: parent.verticalCenter; width: parent.width - Style.space(60) }
-                            Rectangle { width: Style.space(48); height: Style.space(20); radius: Style.space(10); color: root.midFanEnabled ? Qt.rgba(0.8, 0.6, 0.27, 0.3) : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08); anchors.verticalCenter: parent.verticalCenter
-                                MouseArea { id: midSwMouse; anchors.fill: parent; hoverEnabled: true; enabled: root.fanCurveEnabled; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleMidFan() }
-                                PanelToolTip { visible: midSwMouse.containsMouse; text: "Use the custom curve below for the middle fan." }
-                                Text { text: root.midFanEnabled ? "ON" : "OFF"; color: root.midFanEnabled ? "#cc9944" : Qt.darker(root.bar.foreground, 1.6); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true; anchors.centerIn: parent }
+                    Column { visible: root.hasMidFan; width: parent.width; spacing: Style.space(4)
+                        Row { width: parent.width; spacing: Style.space(6)
+                            Rectangle { id: midDot; width: Style.space(10); height: Style.space(10); radius: Style.space(5); color: root.midFanEnabled ? "#cc9944" : "#666"; anchors.verticalCenter: parent.verticalCenter }
+                            Text { textFormat: Text.PlainText; text: strings.t("fan.tab.midFan", "Mid Fan"); color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.bodySmall; font.bold: true; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter; width: Math.max(0, parent.width - midDot.width - midSw.width - Style.space(12)) }
+                            Rectangle { id: midSw; width: Style.space(48); height: Style.space(20); radius: Style.space(10); color: root.midFanEnabled ? Qt.rgba(0.8, 0.6, 0.27, 0.3) : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08); anchors.verticalCenter: parent.verticalCenter
+                                MouseArea { id: midSwMouse; anchors.fill: parent; hoverEnabled: true; enabled: root.profileLoaded; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleMidFan() }
+                                PanelToolTip { visible: midSwMouse.containsMouse; text: strings.t("fan.tab.midTip", "Use the custom curve below for the middle fan.") }
+                                Text { textFormat: Text.PlainText; text: root.midFanEnabled ? strings.t("fan.editor.on", "ON") : strings.t("fan.editor.off", "OFF"); color: root.midFanEnabled ? "#cc9944" : Qt.darker(root.bar.foreground, 1.6); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true; anchors.centerIn: parent }
                             }
                         }
-                        FanCurveEditor {
+                        FanCurvePreview {
                             width: parent.width
                             points: root.midFanPoints
                             enabledState: root.midFanEnabled
-                            interactive: root.fanCurveEnabled
                             accent: "#cc9944"
                             foreground: root.bar.foreground
                             fontFamily: root.bar.fontFamily
-                            onCommit: function(pts) { root.midFanPoints = pts; root.applyFanCurve("mid", pts) }
-                            onReset: root.resetFanCurves()
+                            editLabel: strings.t("fan.editor.openShort", "Edit")
+                            editTip: strings.t("fan.editor.openTip", "Open the fullscreen fan curve editor with point descriptions and fine tuning.")
+                            onEditRequested: root.openFanEditor("mid")
                         }
                     }
                 }
@@ -1166,6 +1322,37 @@ Panel {
         }
     }
 
+    FanCurveOverlay {
+        id: fanCurveOverlay
+        open: root.fanEditorOpen && root.asusctlAvailable
+        bar: root.bar
+        strings: strings
+        profiles: root.profiles
+        currentProfile: root.currentProfile
+        fanProfile: root.fanProfile
+        selectedFan: root.fanEditorFan
+        hasMidFan: root.hasMidFan
+        fanCurveEnabled: root.fanCurveEnabled
+        cpuFanEnabled: root.cpuFanEnabled
+        gpuFanEnabled: root.gpuFanEnabled
+        midFanEnabled: root.midFanEnabled
+        cpuFanPoints: root.cpuFanPoints
+        gpuFanPoints: root.gpuFanPoints
+        midFanPoints: root.midFanPoints
+        sensors: root.sensors
+        fanBusy: fanActionProc.running
+        fanError: root.fanError
+        fanStatus: root.fanStatus
+        onCloseRequested: root.closeFanEditor()
+        onSelectProfileRequested: function(p) { root.selectFanProfile(p) }
+        onSelectFanRequested: function(f) { root.fanEditorFan = f }
+        onToggleMasterRequested: root.toggleFanCurves()
+        onToggleFanRequested: function(f) { root.toggleFan(f) }
+        onCommitCurveRequested: function(f, pts) { root.applyFanCurve(f, pts) }
+        onApplyPresetRequested: function(id) { root.applyFanPreset(id) }
+        onResetProfileRequested: root.resetFanCurves()
+    }
+
     IpcHandler { target: "io.github.moneytosms.asus"; function open() { root.open() } function close() { root.close() } function show() { root.open() } function hide() { root.close() } function toggle() { root.toggle() } function refresh() { root.refresh() } }
     onOpenedChanged: { if (opened) { Qt.callLater(refresh); cursorActive = false } }
     Component.onCompleted: { checkEcoMarker.running = true; checkHyprmoncfg.running = true }
@@ -1178,11 +1365,11 @@ Panel {
     Process { id: infoProc; command: ["asusctl", "info", "--show-supported"]; stdout: StdioCollector { waitForEnd: true; onStreamFinished: {
         root.supported = Model.parseSupportedFeatures(text)
         root.infoLoaded = true
-        // Kick the slash reads here rather than waiting for the next refresh:
-        // hasSlash is only known once this has landed, so the first refresh
-        // always skipped them and the section stayed blank for a full tick.
+        // Kick the slash & fan-curve reads here rather than waiting for the next
+        // refresh: hasSlash/hasFanCurve are only known once this has landed.
         if (root.supported.hasSlash && root.slashModes.length === 0 && !slashListProc.running) slashListProc.running = true
         if (root.supported.hasSlash && !slashStateProc.running) slashStateProc.running = true
+        if (root.supported.hasFanCurve) root.refreshFanCurves()
     } } }
     Process { id: boostProc; command: Model.boostStatusCommand(); stdout: StdioCollector { waitForEnd: true; onStreamFinished: { root.boost = Model.parseBoostState(text) } } }
     // Re-read afterwards so a dismissed or failed auth leaves the UI showing the real state.
@@ -1205,26 +1392,9 @@ Panel {
         root.slashInterval = st.interval
         root.slashModeIndex = st.mode
     } } }
-    Process {
-        id: fanDetailProc
-        command: ["asusctl", "fan-curve", "--get-enabled"]
-        stdout: StdioCollector {
-            waitForEnd: true
-            onStreamFinished: {
-                var info = Model.parseFanCurves(text)
-                root.cpuFanEnabled = info.cpuEnabled
-                root.gpuFanEnabled = info.gpuEnabled
-                root.hasMidFan = info.hasMid
-                root.midFanEnabled = info.midEnabled
-                root.cpuFanPoints = info.cpuPoints
-                root.gpuFanPoints = info.gpuPoints
-                root.midFanPoints = info.midPoints
-                root.fanCurveEnabled = info.cpuEnabled || info.gpuEnabled || (info.hasMid && info.midEnabled)
-                // Also fetch detailed curve data
-                if (!fanModProc.running) fanModProc.running = true
-            }
-        }
-    }
+    // Single source of truth for the selected profile's fan curves: `--mod-profile`
+    // returns points AND per-fan enabled flags for that exact profile, unlike
+    // `--get-enabled` which only ever reports the currently active profile.
     Process {
         id: fanModProc
         command: ["asusctl", "fan-curve", "--mod-profile", root.fanProfile]
@@ -1232,10 +1402,62 @@ Panel {
             waitForEnd: true
             onStreamFinished: {
                 var info = Model.parseFanCurves(text)
+                if (info.hasEnabled) {
+                    root.cpuFanEnabled = info.cpuEnabled
+                    root.gpuFanEnabled = info.gpuEnabled
+                    root.hasMidFan = info.hasMid
+                    root.midFanEnabled = info.midEnabled
+                    root.fanCurveEnabled = info.cpuEnabled || info.gpuEnabled || (info.hasMid && info.midEnabled)
+                }
                 if (info.cpuPoints.length > 0) root.cpuFanPoints = info.cpuPoints
                 if (info.gpuPoints.length > 0) root.gpuFanPoints = info.gpuPoints
                 if (info.midPoints.length > 0) { root.midFanPoints = info.midPoints; root.hasMidFan = true }
             }
+        }
+        onExited: {
+            if (root.fanRefreshQueued) {
+                root.fanRefreshQueued = false
+                root.refreshFanCurves()
+            }
+        }
+    }
+    Process {
+        id: fanActionProc
+        property string statusText: ""
+        property string outBuf: ""
+        property string errBuf: ""
+        onRunningChanged: if (running) { outBuf = ""; errBuf = "" }
+        stdout: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                fanActionProc.outBuf = text
+                var e = Model.parseFanCurveError(text, "")
+                if (e) { root.fanError = e; root.fanStatus = "" }
+            }
+        }
+        stderr: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                fanActionProc.errBuf = text
+                var e = Model.parseFanCurveError("", text)
+                if (e) { root.fanError = e; root.fanStatus = "" }
+            }
+        }
+        onExited: function(code) {
+            var err = Model.parseFanCurveError(outBuf, errBuf)
+            if (!err && code !== 0) err = String(errBuf || "").trim() || ("Command exited with code " + code)
+            if (err) root.fanError = err
+            if (root.fanError === "" && statusText !== "") root.fanStatus = statusText
+            if (root.fanCmdQueue.length > 0) {
+                var q = root.fanCmdQueue.slice()
+                var next = q.shift()
+                root.fanCmdQueue = q
+                fanActionProc.statusText = next.status
+                fanActionProc.command = next.cmd
+                fanActionProc.running = true
+                return
+            }
+            root.refreshFanCurves()
         }
     }
     Process { id: armouryProc; command: ["asusctl", "armoury", "list"]; stdout: StdioCollector { waitForEnd: true; onStreamFinished: {
@@ -1286,14 +1508,14 @@ Panel {
     }
     Process { id: hyprmoncfgSaveProc; onExited: function() { if (!monitorProc.running) monitorProc.running = true } }
     Process { id: sensorProc; command: Model.sensorCommand(); stdout: StdioCollector { waitForEnd: true; onStreamFinished: { root.sensors = Model.parseSensors(text) } } }
-    Process { id: actionProc; onExited: function() { if (!profileProc.running) profileProc.running = true; if (!batteryProc.running) batteryProc.running = true; if (!ledProc.running) ledProc.running = true; if (root.supported.hasSlash && !slashStateProc.running) slashStateProc.running = true; if (!armouryProc.running) armouryProc.running = true; if (!monitorProc.running) monitorProc.running = true; if (!fanDetailProc.running) fanDetailProc.running = true } }
-    Timer { interval: root.refreshInterval; running: root.opened && root.asusctlAvailable; repeat: true; onTriggered: root.refresh() }
+    Process { id: actionProc; onExited: function() { if (!profileProc.running) profileProc.running = true; if (!batteryProc.running) batteryProc.running = true; if (!ledProc.running) ledProc.running = true; if (root.supported.hasSlash && !slashStateProc.running) slashStateProc.running = true; if (!armouryProc.running) armouryProc.running = true; if (!monitorProc.running) monitorProc.running = true; root.refreshFanCurves() } }
+    Timer { interval: root.refreshInterval; running: (root.opened || root.fanEditorOpen) && root.asusctlAvailable; repeat: true; onTriggered: root.refresh() }
 
     // Sensors run on their own, faster tick — the asusctl round-trip is much
     // heavier and its values barely move. Backs off while the panel is closed,
     // where the readings only feed the bar tooltip.
     Timer {
-        interval: root.opened ? 2000 : 20000
+        interval: (root.opened || root.fanEditorOpen) ? 2000 : 20000
         running: root.asusctlAvailable
         repeat: true
         triggeredOnStart: true

@@ -314,6 +314,7 @@ Panel {
     property bool fanEditorOpen: false
     property string fanEditorFan: "cpu"
     property bool fanProfileLoaded: false
+    property bool fanLoadFailed: false
     property string fanError: ""
     property string fanStatus: ""
     property var fanCmdQueue: []
@@ -328,6 +329,7 @@ Panel {
     readonly property string fanProfile: fanEditProfile || currentProfile || "Balanced"
     onFanProfileChanged: {
         fanProfileLoaded = false
+        fanLoadFailed = false
         fanError = ""
         fanStatus = ""
         if (asusctlAvailable && supported.hasFanCurve) refreshFanCurves()
@@ -1474,6 +1476,7 @@ Panel {
                 var hasAnyPoints = info.cpuPoints.length > 0 || info.gpuPoints.length > 0 || info.midPoints.length > 0
                 if (err || !hasAnyPoints) {
                     root.fanProfileLoaded = false
+                    root.fanLoadFailed = true
                     root.fanError = err || strings.t("fan.editor.loadError", "Failed to load fan curves for %1.").arg(targetProfile)
                 } else {
                     if (info.hasEnabled) {
@@ -1487,6 +1490,10 @@ Panel {
                     if (info.gpuPoints.length > 0) root.gpuFanPoints = info.gpuPoints
                     if (info.midPoints.length > 0) { root.midFanPoints = info.midPoints; root.hasMidFan = true }
                     root.fanProfileLoaded = true
+                    if (root.fanLoadFailed) {
+                        root.fanLoadFailed = false
+                        root.fanError = ""
+                    }
                 }
             }
             if (root.fanRefreshQueued || !matchesActive) {

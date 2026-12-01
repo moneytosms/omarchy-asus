@@ -184,106 +184,208 @@ function parseBatteryInfo(raw) {
 // Fan curves — parse per-fan data from `asusctl fan-curve --get-enabled`
 // and `asusctl fan-curve --mod-profile <name>`
 // ============================================================
+var FAN_TEMP_MIN = 20
+var FAN_TEMP_MAX = 100
+
+var FAN_POINT_ROLES = [
+    { key: "idle", title: "Idle / Minimum", desc: "Baseline speed at low temperatures and idle" },
+    { key: "light", title: "Light Load", desc: "Start of ramp-up during browsing or video" },
+    { key: "warmup", title: "Warm-up", desc: "Transition from silent operation to active cooling" },
+    { key: "medium", title: "Medium Load", desc: "Sustained everyday work and multitasking" },
+    { key: "active", title: "Active Load", desc: "Heavy CPU/GPU tasks, builds, or light gaming" },
+    { key: "high", title: "High Load", desc: "Intensive sustained load and gaming" },
+    { key: "peak", title: "Peak Load", desc: "Near-maximum cooling before thermal limits" },
+    { key: "critical", title: "Critical / Max", desc: "Thermal safety ceiling near throttling" }
+]
+
+// Curated 8-point presets (all monotonically non-decreasing in temp & speed).
+// CPU curves target Ryzen/Intel ~95°C limit; GPU curves target ~87–88°C limit.
+var FAN_CURVE_PRESETS = [
+    {
+        id: "macbook",
+        label: "MacBook",
+        desc: "Zero-RPM fanless up to ~58 °C, whisper-quiet entry, smooth surge-free ramp, full safety at throttling limit.",
+        cpu: [
+            { temp: 20, speed: 0 }, { temp: 45, speed: 0 }, { temp: 58, speed: 0 }, { temp: 64, speed: 16 },
+            { temp: 72, speed: 28 }, { temp: 80, speed: 48 }, { temp: 88, speed: 74 }, { temp: 95, speed: 100 }
+        ],
+        gpu: [
+            { temp: 20, speed: 0 }, { temp: 44, speed: 0 }, { temp: 56, speed: 0 }, { temp: 62, speed: 15 },
+            { temp: 69, speed: 26 }, { temp: 76, speed: 46 }, { temp: 82, speed: 72 }, { temp: 88, speed: 100 }
+        ],
+        mid: [
+            { temp: 20, speed: 0 }, { temp: 45, speed: 0 }, { temp: 58, speed: 0 }, { temp: 65, speed: 15 },
+            { temp: 73, speed: 28 }, { temp: 81, speed: 48 }, { temp: 88, speed: 72 }, { temp: 95, speed: 95 }
+        ]
+    },
+    {
+        id: "silent",
+        label: "Silent",
+        desc: "Zero-RPM at idle and low noise ceiling even under load.",
+        cpu: [
+            { temp: 20, speed: 0 }, { temp: 42, speed: 0 }, { temp: 55, speed: 0 }, { temp: 62, speed: 14 },
+            { temp: 70, speed: 22 }, { temp: 78, speed: 34 }, { temp: 86, speed: 52 }, { temp: 95, speed: 75 }
+        ],
+        gpu: [
+            { temp: 20, speed: 0 }, { temp: 42, speed: 0 }, { temp: 54, speed: 0 }, { temp: 60, speed: 14 },
+            { temp: 68, speed: 22 }, { temp: 75, speed: 35 }, { temp: 82, speed: 54 }, { temp: 88, speed: 78 }
+        ],
+        mid: [
+            { temp: 20, speed: 0 }, { temp: 42, speed: 0 }, { temp: 55, speed: 0 }, { temp: 62, speed: 12 },
+            { temp: 70, speed: 20 }, { temp: 78, speed: 32 }, { temp: 86, speed: 48 }, { temp: 95, speed: 70 }
+        ]
+    },
+    {
+        id: "balanced",
+        label: "Balanced",
+        desc: "Early gentle airflow for a cooler chassis with steady linear ramp.",
+        cpu: [
+            { temp: 20, speed: 0 }, { temp: 42, speed: 10 }, { temp: 50, speed: 18 }, { temp: 58, speed: 28 },
+            { temp: 66, speed: 40 }, { temp: 74, speed: 56 }, { temp: 84, speed: 78 }, { temp: 94, speed: 100 }
+        ],
+        gpu: [
+            { temp: 20, speed: 0 }, { temp: 40, speed: 10 }, { temp: 48, speed: 18 }, { temp: 56, speed: 28 },
+            { temp: 64, speed: 42 }, { temp: 72, speed: 58 }, { temp: 80, speed: 80 }, { temp: 88, speed: 100 }
+        ],
+        mid: [
+            { temp: 20, speed: 0 }, { temp: 42, speed: 10 }, { temp: 50, speed: 18 }, { temp: 58, speed: 26 },
+            { temp: 66, speed: 38 }, { temp: 74, speed: 54 }, { temp: 84, speed: 75 }, { temp: 94, speed: 95 }
+        ]
+    },
+    {
+        id: "cooling",
+        label: "Max Cooling",
+        desc: "Aggressive early airflow for gaming, rendering, and sustained boost.",
+        cpu: [
+            { temp: 20, speed: 15 }, { temp: 40, speed: 25 }, { temp: 50, speed: 36 }, { temp: 58, speed: 48 },
+            { temp: 66, speed: 62 }, { temp: 74, speed: 78 }, { temp: 82, speed: 92 }, { temp: 90, speed: 100 }
+        ],
+        gpu: [
+            { temp: 20, speed: 15 }, { temp: 40, speed: 26 }, { temp: 48, speed: 38 }, { temp: 56, speed: 52 },
+            { temp: 64, speed: 66 }, { temp: 72, speed: 82 }, { temp: 78, speed: 94 }, { temp: 84, speed: 100 }
+        ],
+        mid: [
+            { temp: 20, speed: 15 }, { temp: 40, speed: 24 }, { temp: 50, speed: 35 }, { temp: 58, speed: 48 },
+            { temp: 66, speed: 60 }, { temp: 74, speed: 76 }, { temp: 82, speed: 90 }, { temp: 90, speed: 100 }
+        ]
+    }
+]
+
+function fanPresetDef(id) {
+    for (var i = 0; i < FAN_CURVE_PRESETS.length; i++) {
+        if (FAN_CURVE_PRESETS[i].id === id) return FAN_CURVE_PRESETS[i]
+    }
+    return null
+}
+
+function fanPointsMatch(a, b) {
+    if (!a || !b || a.length !== b.length || a.length === 0) return false
+    for (var i = 0; i < a.length; i++) {
+        if (Math.round(a[i].temp) !== Math.round(b[i].temp)) return false
+        // Allow +-1% tolerance for 0-100% -> 0-255 PWM -> 0-100% round-trip rounding.
+        if (Math.abs(Math.round(a[i].speed) - Math.round(b[i].speed)) > 1) return false
+    }
+    return true
+}
+
+function matchFanPreset(cpuPoints, gpuPoints, midPoints, hasMid) {
+    for (var i = 0; i < FAN_CURVE_PRESETS.length; i++) {
+        var p = FAN_CURVE_PRESETS[i]
+        var cpuOk = fanPointsMatch(cpuPoints, p.cpu)
+        var gpuOk = (!gpuPoints || gpuPoints.length === 0) ? true : fanPointsMatch(gpuPoints, p.gpu)
+        var midOk = !hasMid ? true : fanPointsMatch(midPoints, p.mid)
+        if (cpuOk && gpuOk && midOk) return p.id
+    }
+    return ""
+}
+
+function fanPointMeta(index, total) {
+    var count = total > 0 ? total : FAN_POINT_ROLES.length
+    var roleIdx = index
+    if (count !== FAN_POINT_ROLES.length && count > 1) {
+        roleIdx = Math.round(index * (FAN_POINT_ROLES.length - 1) / (count - 1))
+    }
+    var role = FAN_POINT_ROLES[clamp(roleIdx, 0, FAN_POINT_ROLES.length - 1)]
+    return {
+        index: index,
+        code: "P" + (index + 1),
+        key: role.key,
+        title: role.title,
+        desc: role.desc
+    }
+}
+
+function parseNumberList(line, prefix) {
+    return line.replace(prefix, "").replace(/[()]/g, "").split(",")
+        .map(function(s) { return parseInt(s.trim()) })
+        .filter(function(n) { return !isNaN(n) })
+}
+
 function parseFanCurves(raw) {
     var text = String(raw || "")
-    var result = { cpuEnabled: false, gpuEnabled: false, midEnabled: false, hasMid: false, cpuPoints: [], gpuPoints: [], midPoints: [] }
+    var result = {
+        cpuEnabled: false, gpuEnabled: false, midEnabled: false,
+        hasMid: false, hasEnabled: false,
+        cpuPoints: [], gpuPoints: [], midPoints: []
+    }
 
-    // Parse enabled state: "CPU: enabled: false, 40c:6%,..."
+    // Parse compact lines from `asusctl fan-curve --get-enabled`:
+    //   "CPU: enabled: false, 20c:6%,44c:10%,..."
     var lines = text.split("\n")
     for (var i = 0; i < lines.length; i++) {
         var line = lines[i].trim()
-        if (line.indexOf("CPU:") >= 0) {
-            result.cpuEnabled = line.indexOf("enabled: true") >= 0
-            // Extract curve points after the comma
-            var idx = line.indexOf(",")
-            if (idx >= 0) {
-                var curveStr = line.substring(idx + 1).trim()
-                result.cpuPoints = parseFanPoints(curveStr)
-            }
-        }
-        if (line.indexOf("GPU:") >= 0) {
-            result.gpuEnabled = line.indexOf("enabled: true") >= 0
-            var idx2 = line.indexOf(",")
-            if (idx2 >= 0) {
-                var curveStr2 = line.substring(idx2 + 1).trim()
-                result.gpuPoints = parseFanPoints(curveStr2)
-            }
-        }
-        if (line.indexOf("MID:") >= 0) {
-            result.hasMid = true
-            result.midEnabled = line.indexOf("enabled: true") >= 0
-            var idx3 = line.indexOf(",")
-            if (idx3 >= 0) {
-                var curveStr3 = line.substring(idx3 + 1).trim()
-                result.midPoints = parseFanPoints(curveStr3)
+        var targets = [
+            { prefix: "CPU:", enKey: "cpuEnabled", ptsKey: "cpuPoints", mid: false },
+            { prefix: "GPU:", enKey: "gpuEnabled", ptsKey: "gpuPoints", mid: false },
+            { prefix: "MID:", enKey: "midEnabled", ptsKey: "midPoints", mid: true }
+        ]
+        for (var ti = 0; ti < targets.length; ti++) {
+            var t = targets[ti]
+            if (line.indexOf(t.prefix) >= 0) {
+                if (t.mid) result.hasMid = true
+                result.hasEnabled = true
+                result[t.enKey] = line.indexOf("enabled: true") >= 0
+                var commaIdx = line.indexOf(",")
+                if (commaIdx >= 0) {
+                    result[t.ptsKey] = parseFanPoints(line.substring(commaIdx + 1).trim())
+                }
             }
         }
     }
 
-    // Also parse detailed curve from `fan-curve --mod-profile` output
-    // Format: pwm: (2, 17, 30, ...), temp: (50, 65, 69, ...)
+    // Parse detailed per-profile output from `asusctl fan-curve --mod-profile <name>`:
+    //   fan: CPU,
+    //   pwm: (17, 28, ...),
+    //   temp: (20, 44, ...),
+    //   enabled: false,
+    var blockTargets = [
+        { match: "fan: CPU", enKey: "cpuEnabled", ptsKey: "cpuPoints", mid: false },
+        { match: "fan: GPU", enKey: "gpuEnabled", ptsKey: "gpuPoints", mid: false },
+        { match: "fan: MID", enKey: "midEnabled", ptsKey: "midPoints", mid: true }
+    ]
     for (var j = 0; j < lines.length; j++) {
         var ln = lines[j].trim()
-        if (ln.indexOf("fan: CPU") >= 0) {
-            // Look ahead for pwm and temp lines
-            for (var k = j + 1; k < Math.min(j + 5, lines.length); k++) {
-                var pline = lines[k].trim()
-                if (pline.indexOf("pwm:") >= 0) {
-                    var pwms = pline.replace("pwm:", "").replace(/[()]/g, "").split(",").map(function(s) { return parseInt(s.trim()) }).filter(function(n) { return !isNaN(n) })
-                    // Find matching temp line
-                    for (var t = k + 1; t < Math.min(k + 3, lines.length); t++) {
-                        var tline = lines[t].trim()
-                        if (tline.indexOf("temp:") >= 0) {
-                            var temps = tline.replace("temp:", "").replace(/[()]/g, "").split(",").map(function(s) { return parseInt(s.trim()) }).filter(function(n) { return !isNaN(n) })
-                            result.cpuPoints = []
-                            for (var m = 0; m < Math.min(pwms.length, temps.length); m++) {
-                                result.cpuPoints.push({ temp: temps[m], speed: Math.round(pwms[m] / 255 * 100) })
-                            }
-                            break
-                        }
+        for (var bi = 0; bi < blockTargets.length; bi++) {
+            var bt = blockTargets[bi]
+            if (ln.indexOf(bt.match) >= 0) {
+                if (bt.mid) result.hasMid = true
+                var pwms = null, temps = null
+                for (var k = j + 1; k < Math.min(j + 7, lines.length); k++) {
+                    var sub = lines[k].trim()
+                    if (sub.indexOf("),") === 0 || sub === ")") break
+                    if (sub.indexOf("pwm:") >= 0) pwms = parseNumberList(sub, "pwm:")
+                    else if (sub.indexOf("temp:") >= 0) temps = parseNumberList(sub, "temp:")
+                    else if (sub.indexOf("enabled:") >= 0) {
+                        result[bt.enKey] = sub.indexOf("true") >= 0
+                        result.hasEnabled = true
                     }
-                    break
                 }
-            }
-        }
-        if (ln.indexOf("fan: GPU") >= 0) {
-            for (var k2 = j + 1; k2 < Math.min(j + 5, lines.length); k2++) {
-                var pline2 = lines[k2].trim()
-                if (pline2.indexOf("pwm:") >= 0) {
-                    var pwms2 = pline2.replace("pwm:", "").replace(/[()]/g, "").split(",").map(function(s) { return parseInt(s.trim()) }).filter(function(n) { return !isNaN(n) })
-                    for (var t2 = k2 + 1; t2 < Math.min(k2 + 3, lines.length); t2++) {
-                        var tline2 = lines[t2].trim()
-                        if (tline2.indexOf("temp:") >= 0) {
-                            var temps2 = tline2.replace("temp:", "").replace(/[()]/g, "").split(",").map(function(s) { return parseInt(s.trim()) }).filter(function(n) { return !isNaN(n) })
-                            result.gpuPoints = []
-                            for (var m2 = 0; m2 < Math.min(pwms2.length, temps2.length); m2++) {
-                                result.gpuPoints.push({ temp: temps2[m2], speed: Math.round(pwms2[m2] / 255 * 100) })
-                            }
-                            break
-                        }
+                if (pwms && temps) {
+                    var pts = []
+                    for (var m = 0; m < Math.min(pwms.length, temps.length); m++) {
+                        pts.push({ temp: temps[m], speed: Math.round(pwms[m] / 255 * 100) })
                     }
-                    break
-                }
-            }
-        }
-        if (ln.indexOf("fan: MID") >= 0) {
-            result.hasMid = true
-            for (var k3 = j + 1; k3 < Math.min(j + 5, lines.length); k3++) {
-                var pline3 = lines[k3].trim()
-                if (pline3.indexOf("pwm:") >= 0) {
-                    var pwms3 = pline3.replace("pwm:", "").replace(/[()]/g, "").split(",").map(function(s) { return parseInt(s.trim()) }).filter(function(n) { return !isNaN(n) })
-                    for (var t3 = k3 + 1; t3 < Math.min(k3 + 3, lines.length); t3++) {
-                        var tline3 = lines[t3].trim()
-                        if (tline3.indexOf("temp:") >= 0) {
-                            var temps3 = tline3.replace("temp:", "").replace(/[()]/g, "").split(",").map(function(s) { return parseInt(s.trim()) }).filter(function(n) { return !isNaN(n) })
-                            result.midPoints = []
-                            for (var m3 = 0; m3 < Math.min(pwms3.length, temps3.length); m3++) {
-                                result.midPoints.push({ temp: temps3[m3], speed: Math.round(pwms3[m3] / 255 * 100) })
-                            }
-                            break
-                        }
-                    }
-                    break
+                    result[bt.ptsKey] = pts
                 }
             }
         }
@@ -292,20 +394,88 @@ function parseFanCurves(raw) {
     return result
 }
 
-// Serializes curve points back into asusctl's --data format: "30c:1%,49c:2%,...".
+// Serializes curve points back into asusctl's --data format: "20c:6%,44c:10%,...".
 function serializeFanPoints(points) {
     return points.map(function(p) { return Math.round(p.temp) + "c:" + Math.round(p.speed) + "%" }).join(",")
 }
 
-// Moves point[index] to a new temp/speed, clamped to bounds and kept sorted
-// by temp (dragging past a neighbor swaps order rather than crossing it).
+// Moves point[index] to a new temp/speed, clamped to [20..100]C / [0..100]%.
+// Keeps point indices stable and enforces non-decreasing temp AND speed across
+// the entire curve (pushing neighbors smoothly) because asusd rejects any curve
+// where a later point has a lower temperature or lower PWM than an earlier one.
 function moveFanPoint(points, index, temp, speed) {
-    var pts = points.map(function(p) { return { temp: p.temp, speed: p.speed } })
+    var pts = points.map(function(p) { return { temp: Math.round(p.temp), speed: Math.round(p.speed) } })
     if (index < 0 || index >= pts.length) return pts
-    pts[index].temp = clamp(Math.round(temp), 30, 100)
-    pts[index].speed = clamp(Math.round(speed), 0, 100)
-    pts.sort(function(a, b) { return a.temp - b.temp })
+    var newTemp = clamp(Math.round(temp), FAN_TEMP_MIN, FAN_TEMP_MAX)
+    var newSpeed = clamp(Math.round(speed), 0, 100)
+    pts[index].temp = newTemp
+    pts[index].speed = newSpeed
+    for (var i = index - 1; i >= 0; i--) {
+        if (pts[i].temp > pts[i + 1].temp) pts[i].temp = pts[i + 1].temp
+        if (pts[i].speed > pts[i + 1].speed) pts[i].speed = pts[i + 1].speed
+    }
+    for (var j = index + 1; j < pts.length; j++) {
+        if (pts[j].temp < pts[j - 1].temp) pts[j].temp = pts[j - 1].temp
+        if (pts[j].speed < pts[j - 1].speed) pts[j].speed = pts[j - 1].speed
+    }
     return pts
+}
+
+// Linearly interpolates the target fan speed (%) at a given temperature.
+function interpolateFanSpeed(points, temp) {
+    if (!points || points.length === 0 || temp < 0) return -1
+    if (temp <= points[0].temp) return points[0].speed
+    var last = points[points.length - 1]
+    if (temp >= last.temp) return last.speed
+    for (var i = 1; i < points.length; i++) {
+        var a = points[i - 1], b = points[i]
+        if (temp <= b.temp) {
+            if (b.temp === a.temp) return b.speed
+            var t = (temp - a.temp) / (b.temp - a.temp)
+            return Math.round(a.speed + (b.speed - a.speed) * t)
+        }
+    }
+    return last.speed
+}
+
+// asusctl prints D-Bus failures ("Error: ...") and pre-dispatch diagnostics
+// ("Version mismatch: ...", "Could not get asusd version: ...") and still
+// exits with code 0.
+function parseFanCurveError(stdout, stderr) {
+    var combined = (String(stderr || "") + "\n" + String(stdout || "")).split("\n")
+    for (var i = 0; i < combined.length; i++) {
+        var line = combined[i].trim()
+        if (line.indexOf("Error:") === 0) {
+            return line.replace(/^Error:\s*(org\.freedesktop\.DBus\.Error\.Failed:\s*)?/, "").trim()
+        }
+        if (line.indexOf("Version mismatch:") === 0 || line.indexOf("Could not get asusd version:") === 0) {
+            return line
+        }
+    }
+    return ""
+}
+
+// Maps profile name to asusd's ThrottlePolicy enum
+// (0=Balanced, 1=Performance, 2=Quiet, 3=LowPower, 4=Custom).
+function fanProfileId(profile) {
+    if (profile === "Balanced") return 0
+    if (profile === "Performance") return 1
+    if (profile === "Quiet") return 2
+    if (profile === "LowPower") return 3
+    if (profile === "Custom") return 4
+    return -1
+}
+
+// `asusctl fan-curve --default` ignores --mod-profile on asusctl 6.x and always
+// resets the currently active profile. Calling SetCurvesToDefaults over D-Bus
+// resets the exact profile selected in the editor; unmapped profiles return null
+// rather than risking resetting the wrong profile.
+function resetFanCurvesCommand(profile) {
+    var id = fanProfileId(profile)
+    if (id >= 0) {
+        return ["busctl", "call", "xyz.ljones.Asusd", "/xyz/ljones", "xyz.ljones.FanCurves", "SetCurvesToDefaults", "u", String(id)]
+    }
+    return null
 }
 
 function parseFanPoints(str) {

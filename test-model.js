@@ -168,12 +168,89 @@ assert.deepEqual(f.auraModes, ["Static", "Breathe"])
 assert.equal(M.supportedEffects(f.auraModes).length, 2)
 
 // ---------------------------------------------------------------- fan curves
-const pts = M.parseFanPoints("30c:1%,49c:2%,60c:40%")
-assert.deepEqual(pts, [{ temp: 30, speed: 1 }, { temp: 49, speed: 2 }, { temp: 60, speed: 40 }])
-assert.equal(M.serializeFanPoints(pts), "30c:1%,49c:2%,60c:40%")
-// Dragging past a neighbour reorders instead of crossing, and stays in bounds.
-const moved = M.moveFanPoint(pts, 0, 200, -5)
-assert.deepEqual(moved[moved.length - 1], { temp: 100, speed: 0 })
+const pts = M.parseFanPoints("20c:6%,49c:20%,60c:40%")
+assert.deepEqual(pts, [{ temp: 20, speed: 6 }, { temp: 49, speed: 20 }, { temp: 60, speed: 40 }])
+assert.equal(M.serializeFanPoints(pts), "20c:6%,49c:20%,60c:40%")
+// Moving a point clamps to [20..100]C / [0..100]%, keeps index stable, and pushes
+// neighbours so both temp and speed stay monotonically non-decreasing for asusd.
+const movedHigh = M.moveFanPoint(pts, 0, 200, 80)
+assert.deepEqual(movedHigh, [{ temp: 100, speed: 80 }, { temp: 100, speed: 80 }, { temp: 100, speed: 80 }])
+const movedDown = M.moveFanPoint(pts, 2, 30, 5)
+assert.deepEqual(movedDown, [{ temp: 20, speed: 5 }, { temp: 30, speed: 5 }, { temp: 30, speed: 5 }])
+const movedLowTemp = M.moveFanPoint(pts, 0, 10, -5)
+assert.deepEqual(movedLowTemp[0], { temp: 20, speed: 0 })
+
+// Detailed `--mod-profile` output carries both curve points AND per-fan enabled flags.
+const MOD_PROFILE = `Fan curves for Quiet
+
+[
+    (
+        fan: CPU,
+        pwm: (17, 28, 35, 40, 48, 58, 71, 89),
+        temp: (20, 44, 47, 50, 53, 56, 60, 98),
+        enabled: true,
+    ),
+    (
+        fan: GPU,
+        pwm: (28, 35, 45, 53, 63, 71, 86, 102),
+        temp: (20, 44, 47, 50, 53, 56, 60, 98),
+        enabled: false,
+    ),
+]
+`
+const parsedMod = M.parseFanCurves(MOD_PROFILE)
+assert.equal(parsedMod.hasEnabled, true)
+assert.equal(parsedMod.cpuEnabled, true)
+assert.equal(parsedMod.gpuEnabled, false)
+assert.equal(parsedMod.cpuPoints.length, 8)
+assert.deepEqual(parsedMod.cpuPoints[0], { temp: 20, speed: 7 })
+assert.deepEqual(parsedMod.gpuPoints[7], { temp: 98, speed: 40 })
+
+// Interpolation, error extraction, reset command, and point role metadata.
+assert.equal(M.interpolateFanSpeed(pts, 15), 6)
+assert.equal(M.interpolateFanSpeed(pts, 55), 31)
+assert.equal(M.interpolateFanSpeed(pts, 95), 40)
+assert.equal(M.parseFanCurveError("Error: org.freedesktop.DBus.Error.Failed: Invalid percentage", ""), "Invalid percentage")
+assert.equal(M.parseFanCurveError("Version mismatch: asusd 6.4.0 vs asusctl 6.5.0\n", ""), "Version mismatch: asusd 6.4.0 vs asusctl 6.5.0")
+assert.equal(M.parseFanCurveError("", "Could not get asusd version: Connection refused\n"), "Could not get asusd version: Connection refused")
+assert.equal(M.parseFanCurveError("Fan curves for Quiet\n", ""), "")
+assert.deepEqual(M.resetFanCurvesCommand("Quiet"), ["busctl", "call", "xyz.ljones.Asusd", "/xyz/ljones", "xyz.ljones.FanCurves", "SetCurvesToDefaults", "u", "2"])
+assert.deepEqual(M.resetFanCurvesCommand("LowPower"), ["busctl", "call", "xyz.ljones.Asusd", "/xyz/ljones", "xyz.ljones.FanCurves", "SetCurvesToDefaults", "u", "3"])
+assert.deepEqual(M.resetFanCurvesCommand("Custom"), ["busctl", "call", "xyz.ljones.Asusd", "/xyz/ljones", "xyz.ljones.FanCurves", "SetCurvesToDefaults", "u", "4"])
+assert.equal(M.resetFanCurvesCommand("UnknownProfile"), null)
+assert.equal(M.fanPointMeta(0, 8).code, "P1")
+assert.equal(M.fanPointMeta(7, 8).key, "critical")
+
+// Every built-in fan preset must have 8 points in bounds and stay monotonically
+// non-decreasing in both temp and speed so asusd never rejects it.
+assert.ok(M.FAN_CURVE_PRESETS.length >= 4)
+assert.ok(M.fanPresetDef("macbook"))
+for (const preset of M.FAN_CURVE_PRESETS) {
+    for (const fan of ["cpu", "gpu", "mid"]) {
+        const curve = preset[fan]
+        assert.equal(curve.length, 8, `${preset.id}.${fan} must have 8 points`)
+        for (let i = 0; i < curve.length; i++) {
+            assert.ok(curve[i].temp >= M.FAN_TEMP_MIN && curve[i].temp <= M.FAN_TEMP_MAX)
+            assert.ok(curve[i].speed >= 0 && curve[i].speed <= 100)
+            if (i > 0) {
+                assert.ok(curve[i].temp >= curve[i - 1].temp, `${preset.id}.${fan} temp monotonic`)
+                assert.ok(curve[i].speed >= curve[i - 1].speed, `${preset.id}.${fan} speed monotonic`)
+            }
+        }
+    }
+}
+const mb = M.fanPresetDef("macbook")
+assert.equal(M.matchFanPreset(mb.cpu, mb.gpu), "macbook")
+// Tolerance boundaries: +-1% PWM round-trip difference matches, +-2% does not.
+const mbPlus1 = mb.cpu.map((p, idx) => idx === 3 ? { temp: p.temp, speed: p.speed + 1 } : p)
+const mbPlus2 = mb.cpu.map((p, idx) => idx === 3 ? { temp: p.temp, speed: p.speed + 2 } : p)
+assert.equal(M.matchFanPreset(mbPlus1, mb.gpu), "macbook")
+assert.equal(M.matchFanPreset(mbPlus2, mb.gpu), "")
+// Three-fan systems also check the Mid fan curve when hasMid is true.
+assert.equal(M.matchFanPreset(mb.cpu, mb.gpu, mb.mid, true), "macbook")
+const mbMidChanged = mb.mid.map((p, idx) => idx === 4 ? { temp: p.temp, speed: p.speed + 5 } : p)
+assert.equal(M.matchFanPreset(mb.cpu, mb.gpu, mbMidChanged, true), "")
+assert.equal(M.matchFanPreset(pts, mb.gpu), "")
 
 // ---------------------------------------------------------------- slash
 // Verbatim `asusctl slash list` output (asusctl 6.4.0, ROG Zephyrus G14

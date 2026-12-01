@@ -35,6 +35,7 @@ OverlayWindow {
     property var sensors: ({ cpuTemp: -1, gpuTemp: -1, fanCpu: -1, fanGpu: -1 })
 
     property bool fanBusy: false
+    property bool profileReady: true
     property string fanError: ""
     property string fanStatus: ""
 
@@ -43,7 +44,7 @@ OverlayWindow {
     signal selectFanRequested(string fan)
     signal toggleMasterRequested()
     signal toggleFanRequested(string fan)
-    signal commitCurveRequested(string fan, var points)
+    signal commitCurveRequested(string profile, string fan, var points, bool preserveEnabled)
     signal applyPresetRequested(string presetId)
     signal resetProfileRequested()
 
@@ -63,11 +64,16 @@ OverlayWindow {
     readonly property bool activeFanEnabled: selectedFan === "gpu" ? gpuFanEnabled : (selectedFan === "mid" ? midFanEnabled : cpuFanEnabled)
     readonly property int liveTemp: selectedFan === "gpu" ? sensors.gpuTemp : (selectedFan === "cpu" ? sensors.cpuTemp : -1)
     readonly property int liveRpm: selectedFan === "gpu" ? sensors.fanGpu : (selectedFan === "cpu" ? sensors.fanCpu : -1)
+    readonly property bool isAppliedCurve: profileReady && fanProfile === currentProfile && activeFanEnabled && !draftDirty && dragIndex < 0
 
     readonly property var sourcePoints: selectedFan === "gpu" ? gpuFanPoints : (selectedFan === "mid" ? midFanPoints : cpuFanPoints)
-    readonly property string activePresetId: Model.matchFanPreset(cpuFanPoints, gpuFanPoints)
+    readonly property string activePresetId: profileReady ? Model.matchFanPreset(cpuFanPoints, gpuFanPoints, midFanPoints, hasMidFan) : ""
 
     property var draftPoints: []
+    property var dragOriginPoints: []
+    property bool draftDirty: false
+    property var pendingNudge: null
+    property string draftTargetKey: ""
     property int selectedIndex: 0
     property int hoverIndex: -1
     property int dragIndex: -1
@@ -76,35 +82,57 @@ OverlayWindow {
         return strings ? strings.t(key, fallback) : (fallback || key)
     }
 
-    function syncDraftFromSource() {
-        if (dragIndex >= 0) return
-        var src = sourcePoints || []
-        var copy = []
+    function clonePoints(pts) {
+        var out = []
+        var src = pts || []
         for (var i = 0; i < src.length; i++) {
-            copy.push({ temp: Math.round(src[i].temp), speed: Math.round(src[i].speed) })
+            out.push({ temp: Math.round(src[i].temp), speed: Math.round(src[i].speed) })
         }
-        draftPoints = copy
-        if (copy.length > 0 && selectedIndex >= copy.length) selectedIndex = copy.length - 1
+        return out
+    }
+
+    function flushPendingNudge() {
+        nudgeCommitTimer.stop()
+        if (!pendingNudge) return
+        var item = pendingNudge
+        pendingNudge = null
+        draftDirty = false
+        if (item.points && item.points.length > 0) {
+            overlay.commitCurveRequested(item.profile, item.fan, item.points, item.enabled)
+        }
+    }
+
+    function syncDraftFromSource(force) {
+        var key = fanProfile + ":" + selectedFan
+        if (!force && key === draftTargetKey && (dragIndex >= 0 || draftDirty)) return
+        draftPoints = clonePoints(sourcePoints)
+        draftTargetKey = key
+        draftDirty = false
+        if (draftPoints.length > 0 && selectedIndex >= draftPoints.length) selectedIndex = draftPoints.length - 1
         if (selectedIndex < 0) selectedIndex = 0
         chartCanvas.requestPaint()
     }
 
-    function nudgeSelected(dTemp, dSpeed) {
-        if (draftPoints.length === 0) return
-        var idx = Model.clamp(selectedIndex, 0, draftPoints.length - 1)
-        var cur = draftPoints[idx]
-        draftPoints = Model.moveFanPoint(draftPoints, idx, cur.temp + dTemp, cur.speed + dSpeed)
+    function scheduleNudge(nextPoints) {
+        draftPoints = nextPoints
+        draftDirty = true
+        pendingNudge = { profile: fanProfile, fan: selectedFan, points: clonePoints(nextPoints), enabled: activeFanEnabled }
         chartCanvas.requestPaint()
         nudgeCommitTimer.restart()
     }
 
+    function nudgeSelected(dTemp, dSpeed) {
+        if (!profileReady || draftPoints.length === 0) return
+        var idx = Model.clamp(selectedIndex, 0, draftPoints.length - 1)
+        var cur = draftPoints[idx]
+        scheduleNudge(Model.moveFanPoint(draftPoints, idx, cur.temp + dTemp, cur.speed + dSpeed))
+    }
+
     function stepPoint(idx, dTemp, dSpeed) {
-        if (idx < 0 || idx >= draftPoints.length) return
+        if (!profileReady || idx < 0 || idx >= draftPoints.length) return
         selectedIndex = idx
         var cur = draftPoints[idx]
-        draftPoints = Model.moveFanPoint(draftPoints, idx, cur.temp + dTemp, cur.speed + dSpeed)
-        chartCanvas.requestPaint()
-        nudgeCommitTimer.restart()
+        scheduleNudge(Model.moveFanPoint(draftPoints, idx, cur.temp + dTemp, cur.speed + dSpeed))
     }
 
     function pointTitle(index) {
@@ -117,19 +145,26 @@ OverlayWindow {
         return tr("fan.point." + meta.key + ".desc", meta.desc)
     }
 
-    onSourcePointsChanged: syncDraftFromSource()
+    onSourcePointsChanged: syncDraftFromSource(false)
     onLiveTempChanged: if (open) chartCanvas.requestPaint()
     onActiveFanEnabledChanged: if (open) chartCanvas.requestPaint()
-    onSelectedFanChanged: {
+    onFanProfileChanged: {
+        flushPendingNudge()
         dragIndex = -1
         hoverIndex = -1
-        syncDraftFromSource()
+        syncDraftFromSource(true)
+    }
+    onSelectedFanChanged: {
+        flushPendingNudge()
+        dragIndex = -1
+        hoverIndex = -1
+        syncDraftFromSource(true)
     }
     onOpenChanged: {
         dragIndex = -1
         hoverIndex = -1
         if (open) {
-            syncDraftFromSource()
+            syncDraftFromSource(true)
             Qt.callLater(function() {
                 if (overlay.open) {
                     keyCatcher.forceActiveFocus()
@@ -137,7 +172,7 @@ OverlayWindow {
                 }
             })
         } else {
-            nudgeCommitTimer.stop()
+            flushPendingNudge()
         }
     }
 
@@ -145,11 +180,7 @@ OverlayWindow {
         id: nudgeCommitTimer
         interval: 220
         repeat: false
-        onTriggered: {
-            if (overlay.draftPoints.length > 0) {
-                overlay.commitCurveRequested(overlay.selectedFan, overlay.draftPoints)
-            }
-        }
+        onTriggered: overlay.flushPendingNudge()
     }
 
     // Fullscreen themed backdrop
@@ -163,7 +194,10 @@ OverlayWindow {
         anchors.fill: parent
         focus: true
 
-        Keys.onEscapePressed: overlay.closeRequested()
+        Keys.onEscapePressed: {
+            overlay.flushPendingNudge()
+            overlay.closeRequested()
+        }
         Keys.onPressed: function(event) {
             var step = (event.modifiers & Qt.ShiftModifier) ? 5 : 1
             if (event.key === Qt.Key_Left) {
@@ -216,7 +250,7 @@ OverlayWindow {
                     Text {
                         textFormat: Text.PlainText
                         visible: overlay.liveTemp >= 0 || overlay.liveRpm >= 0
-                        readonly property int targetPct: Model.interpolateFanSpeed(overlay.draftPoints, overlay.liveTemp)
+                        readonly property int targetPct: overlay.isAppliedCurve ? Model.interpolateFanSpeed(overlay.draftPoints, overlay.liveTemp) : -1
                         text: {
                             var parts = []
                             if (overlay.liveTemp >= 0) parts.push(Model.fmtTemp(overlay.liveTemp))
@@ -244,7 +278,7 @@ OverlayWindow {
                     horizontalPadding: Style.space(12)
                     verticalPadding: Style.space(6)
                     bordered: true
-                    onClicked: overlay.resetProfileRequested()
+                    onClicked: { overlay.flushPendingNudge(); overlay.resetProfileRequested() }
                 }
 
                 // Close button
@@ -256,7 +290,7 @@ OverlayWindow {
                     horizontalPadding: Style.space(12)
                     verticalPadding: Style.space(6)
                     bordered: true
-                    onClicked: overlay.closeRequested()
+                    onClicked: { overlay.flushPendingNudge(); overlay.closeRequested() }
                 }
             }
 
@@ -291,7 +325,7 @@ OverlayWindow {
                             verticalPadding: Style.space(5)
                             bordered: true
                             active: overlay.fanProfile === modelData
-                            onClicked: overlay.selectProfileRequested(String(modelData))
+                            onClicked: { overlay.flushPendingNudge(); overlay.selectProfileRequested(String(modelData)) }
                         }
                     }
                 }
@@ -317,7 +351,7 @@ OverlayWindow {
                         verticalPadding: Style.space(5)
                         bordered: true
                         active: overlay.selectedFan === "cpu"
-                        onClicked: overlay.selectFanRequested("cpu")
+                        onClicked: { overlay.flushPendingNudge(); overlay.selectFanRequested("cpu") }
                     }
                     Button {
                         text: "GPU" + (overlay.sensors.gpuTemp >= 0 ? " " + Model.fmtTemp(overlay.sensors.gpuTemp) : "")
@@ -328,7 +362,7 @@ OverlayWindow {
                         verticalPadding: Style.space(5)
                         bordered: true
                         active: overlay.selectedFan === "gpu"
-                        onClicked: overlay.selectFanRequested("gpu")
+                        onClicked: { overlay.flushPendingNudge(); overlay.selectFanRequested("gpu") }
                     }
                     Button {
                         visible: overlay.hasMidFan
@@ -340,12 +374,13 @@ OverlayWindow {
                         verticalPadding: Style.space(5)
                         bordered: true
                         active: overlay.selectedFan === "mid"
-                        onClicked: overlay.selectFanRequested("mid")
+                        onClicked: { overlay.flushPendingNudge(); overlay.selectFanRequested("mid") }
                     }
                 }
 
                 // Per-fan custom curve toggle
                 Button {
+                    enabled: overlay.profileReady
                     text: overlay.tr("fan.editor.fanToggle", "%1 curve").arg(overlay.fanName) + ": "
                           + (overlay.activeFanEnabled ? overlay.tr("fan.editor.on", "ON") : overlay.tr("fan.editor.off", "OFF"))
                     fontSize: Style.font.bodySmall
@@ -355,7 +390,7 @@ OverlayWindow {
                     verticalPadding: Style.space(5)
                     bordered: true
                     active: overlay.activeFanEnabled
-                    onClicked: overlay.toggleFanRequested(overlay.selectedFan)
+                    onClicked: { overlay.flushPendingNudge(); overlay.toggleFanRequested(overlay.selectedFan) }
                 }
             }
 
@@ -387,7 +422,12 @@ OverlayWindow {
                         verticalPadding: Style.space(5)
                         bordered: true
                         active: isCurrent
-                        onClicked: overlay.applyPresetRequested(modelData.id)
+                        onClicked: {
+                            nudgeCommitTimer.stop()
+                            overlay.pendingNudge = null
+                            overlay.draftDirty = false
+                            overlay.applyPresetRequested(modelData.id)
+                        }
                     }
                 }
 
@@ -406,7 +446,7 @@ OverlayWindow {
 
             // Optional banner when custom curve is currently OFF for this fan/profile
             Rectangle {
-                visible: !overlay.activeFanEnabled
+                visible: overlay.profileReady && !overlay.activeFanEnabled
                 Layout.fillWidth: true
                 implicitHeight: disabledRow.implicitHeight + Style.space(14)
                 radius: Style.cornerRadius
@@ -671,11 +711,9 @@ OverlayWindow {
                             }
                             ctx.stroke()
 
-                            // 6. Live temperature vertical indicator + operating point on curve
+                            // 6. Live temperature vertical indicator (+ operating point ring only when this curve is live)
                             if (overlay.liveTemp >= Model.FAN_TEMP_MIN && overlay.liveTemp <= Model.FAN_TEMP_MAX) {
                                 var lx = chartCard.plotX(overlay.liveTemp)
-                                var lSpeed = Model.interpolateFanSpeed(pts, overlay.liveTemp)
-                                var ly = chartCard.plotY(lSpeed)
                                 ctx.save()
                                 ctx.setLineDash([4, 4])
                                 ctx.strokeStyle = "rgba(255, 200, 80, 0.55)"
@@ -686,13 +724,17 @@ OverlayWindow {
                                 ctx.stroke()
                                 ctx.restore()
 
-                                ctx.beginPath()
-                                ctx.arc(lx, ly, 6, 0, Math.PI * 2)
-                                ctx.fillStyle = "rgba(255, 200, 80, 0.25)"
-                                ctx.fill()
-                                ctx.lineWidth = 2
-                                ctx.strokeStyle = "#ffc850"
-                                ctx.stroke()
+                                if (overlay.isAppliedCurve) {
+                                    var lSpeed = Model.interpolateFanSpeed(pts, overlay.liveTemp)
+                                    var ly = chartCard.plotY(lSpeed)
+                                    ctx.beginPath()
+                                    ctx.arc(lx, ly, 6, 0, Math.PI * 2)
+                                    ctx.fillStyle = "rgba(255, 200, 80, 0.25)"
+                                    ctx.fill()
+                                    ctx.lineWidth = 2
+                                    ctx.strokeStyle = "#ffc850"
+                                    ctx.stroke()
+                                }
                             }
 
                             // 7. Crosshair for active/dragged point
@@ -857,11 +899,15 @@ OverlayWindow {
 
                         onPressed: function(mouse) {
                             keyCatcher.forceActiveFocus()
+                            if (!overlay.profileReady) return
                             var hit = hitTestPoint(mouse.x, mouse.y, 34)
                             if (hit < 0) hit = hitTestPoint(mouse.x, mouse.y, 56)
                             if (hit >= 0) {
+                                overlay.flushPendingNudge()
                                 overlay.selectedIndex = hit
                                 overlay.dragIndex = hit
+                                overlay.dragOriginPoints = overlay.clonePoints(overlay.draftPoints)
+                                overlay.draftDirty = true
                                 chartCanvas.requestPaint()
                             }
                         }
@@ -870,7 +916,9 @@ OverlayWindow {
                             if (overlay.dragIndex >= 0) {
                                 var temp = chartCard.xToTemp(mouse.x)
                                 var speed = chartCard.yToSpeed(mouse.y)
-                                overlay.draftPoints = Model.moveFanPoint(overlay.draftPoints, overlay.dragIndex, temp, speed)
+                                // Compute from the drag-start snapshot so crossing a neighbour
+                                // and pulling back restores the neighbour's original position.
+                                overlay.draftPoints = Model.moveFanPoint(overlay.dragOriginPoints, overlay.dragIndex, temp, speed)
                                 chartCanvas.requestPaint()
                             } else {
                                 var h = hitTestPoint(mouse.x, mouse.y, 28)
@@ -883,15 +931,21 @@ OverlayWindow {
 
                         onReleased: {
                             if (overlay.dragIndex >= 0) {
+                                var committed = overlay.clonePoints(overlay.draftPoints)
                                 overlay.dragIndex = -1
+                                overlay.dragOriginPoints = []
+                                overlay.draftDirty = false
                                 chartCanvas.requestPaint()
-                                overlay.commitCurveRequested(overlay.selectedFan, overlay.draftPoints)
+                                overlay.commitCurveRequested(overlay.fanProfile, overlay.selectedFan, committed, overlay.activeFanEnabled)
                             }
                         }
 
                         onCanceled: {
                             if (overlay.dragIndex >= 0) {
+                                overlay.draftPoints = overlay.clonePoints(overlay.dragOriginPoints)
                                 overlay.dragIndex = -1
+                                overlay.dragOriginPoints = []
+                                overlay.draftDirty = false
                                 chartCanvas.requestPaint()
                             }
                         }
@@ -1062,6 +1116,8 @@ OverlayWindow {
                                             // Fine-tuning steppers for the selected point
                                             RowLayout {
                                                 visible: ptRow.selected
+                                                enabled: overlay.profileReady
+                                                opacity: overlay.profileReady ? 1 : 0.45
                                                 width: parent.width
                                                 spacing: Style.space(8)
 

@@ -211,8 +211,11 @@ assert.equal(M.interpolateFanSpeed(pts, 15), 6)
 assert.equal(M.interpolateFanSpeed(pts, 55), 31)
 assert.equal(M.interpolateFanSpeed(pts, 95), 40)
 assert.equal(M.parseFanCurveError("Error: org.freedesktop.DBus.Error.Failed: Invalid percentage", ""), "Invalid percentage")
+assert.equal(M.parseFanCurveError("Version mismatch: asusd 6.4.0 vs asusctl 6.5.0\n", ""), "Version mismatch: asusd 6.4.0 vs asusctl 6.5.0")
 assert.equal(M.parseFanCurveError("Fan curves for Quiet\n", ""), "")
 assert.deepEqual(M.resetFanCurvesCommand("Quiet"), ["busctl", "call", "xyz.ljones.Asusd", "/xyz/ljones", "xyz.ljones.FanCurves", "SetCurvesToDefaults", "u", "2"])
+assert.deepEqual(M.resetFanCurvesCommand("LowPower"), ["busctl", "call", "xyz.ljones.Asusd", "/xyz/ljones", "xyz.ljones.FanCurves", "SetCurvesToDefaults", "u", "3"])
+assert.equal(M.resetFanCurvesCommand("Custom"), null)
 assert.equal(M.fanPointMeta(0, 8).code, "P1")
 assert.equal(M.fanPointMeta(7, 8).key, "critical")
 
@@ -236,9 +239,15 @@ for (const preset of M.FAN_CURVE_PRESETS) {
 }
 const mb = M.fanPresetDef("macbook")
 assert.equal(M.matchFanPreset(mb.cpu, mb.gpu), "macbook")
-// Tolerates +-1% PWM round-trip rounding when read back from asusd.
-const mbRounded = mb.cpu.map(p => ({ temp: p.temp, speed: Math.round(Math.round(p.speed * 2.55) / 255 * 100) }))
-assert.equal(M.matchFanPreset(mbRounded, mb.gpu), "macbook")
+// Tolerance boundaries: +-1% PWM round-trip difference matches, +-2% does not.
+const mbPlus1 = mb.cpu.map((p, idx) => idx === 3 ? { temp: p.temp, speed: p.speed + 1 } : p)
+const mbPlus2 = mb.cpu.map((p, idx) => idx === 3 ? { temp: p.temp, speed: p.speed + 2 } : p)
+assert.equal(M.matchFanPreset(mbPlus1, mb.gpu), "macbook")
+assert.equal(M.matchFanPreset(mbPlus2, mb.gpu), "")
+// Three-fan systems also check the Mid fan curve when hasMid is true.
+assert.equal(M.matchFanPreset(mb.cpu, mb.gpu, mb.mid, true), "macbook")
+const mbMidChanged = mb.mid.map((p, idx) => idx === 4 ? { temp: p.temp, speed: p.speed + 5 } : p)
+assert.equal(M.matchFanPreset(mb.cpu, mb.gpu, mbMidChanged, true), "")
 assert.equal(M.matchFanPreset(pts, mb.gpu), "")
 
 // ---------------------------------------------------------------- slash

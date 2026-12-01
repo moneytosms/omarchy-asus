@@ -288,12 +288,13 @@ function fanPointsMatch(a, b) {
     return true
 }
 
-function matchFanPreset(cpuPoints, gpuPoints) {
+function matchFanPreset(cpuPoints, gpuPoints, midPoints, hasMid) {
     for (var i = 0; i < FAN_CURVE_PRESETS.length; i++) {
         var p = FAN_CURVE_PRESETS[i]
         var cpuOk = fanPointsMatch(cpuPoints, p.cpu)
         var gpuOk = (!gpuPoints || gpuPoints.length === 0) ? true : fanPointsMatch(gpuPoints, p.gpu)
-        if (cpuOk && gpuOk) return p.id
+        var midOk = !hasMid ? true : fanPointsMatch(midPoints, p.mid)
+        if (cpuOk && gpuOk && midOk) return p.id
     }
     return ""
 }
@@ -437,7 +438,8 @@ function interpolateFanSpeed(points, temp) {
     return last.speed
 }
 
-// asusctl prints D-Bus failures as "Error: ..." and still exits with code 0.
+// asusctl prints D-Bus failures ("Error: ...") and daemon/CLI mismatches
+// ("Version mismatch: ...") and still exits with code 0.
 function parseFanCurveError(stdout, stderr) {
     var combined = (String(stderr || "") + "\n" + String(stdout || "")).split("\n")
     for (var i = 0; i < combined.length; i++) {
@@ -445,27 +447,33 @@ function parseFanCurveError(stdout, stderr) {
         if (line.indexOf("Error:") === 0) {
             return line.replace(/^Error:\s*(org\.freedesktop\.DBus\.Error\.Failed:\s*)?/, "").trim()
         }
+        if (line.indexOf("Version mismatch:") === 0) {
+            return line
+        }
     }
     return ""
 }
 
-// Maps profile name to asusd's ThrottlePolicy enum (0=Balanced, 1=Performance, 2=Quiet).
+// Maps profile name to asusd's ThrottlePolicy enum
+// (0=Balanced, 1=Performance, 2=Quiet, 3=LowPower).
 function fanProfileId(profile) {
     if (profile === "Balanced") return 0
     if (profile === "Performance") return 1
     if (profile === "Quiet") return 2
+    if (profile === "LowPower") return 3
     return -1
 }
 
 // `asusctl fan-curve --default` ignores --mod-profile on asusctl 6.x and always
 // resets the currently active profile. Calling SetCurvesToDefaults over D-Bus
-// resets the exact profile selected in the editor, with CLI fallback.
+// resets the exact profile selected in the editor; unmapped profiles return null
+// rather than risking resetting the wrong profile.
 function resetFanCurvesCommand(profile) {
     var id = fanProfileId(profile)
     if (id >= 0) {
         return ["busctl", "call", "xyz.ljones.Asusd", "/xyz/ljones", "xyz.ljones.FanCurves", "SetCurvesToDefaults", "u", String(id)]
     }
-    return ["asusctl", "fan-curve", "--mod-profile", profile, "--default"]
+    return null
 }
 
 function parseFanPoints(str) {

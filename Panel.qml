@@ -454,6 +454,7 @@ Panel {
     // race, write to the wrong profile, or activate a half-written preset.
     function refreshFanCurves() {
         if (!asusctlAvailable || !supported.hasFanCurve) return
+        if (fanActionProc.inFlight || fanCmdQueue.length > 0) return
         if (fanModProc.running) { fanRefreshQueued = true; return }
         fanRefreshQueued = false
         fanModProc.targetProfile = fanProfile
@@ -483,6 +484,7 @@ Panel {
         return id
     }
     function startFanEntry(entry) {
+        fanActionProc.inFlight = true
         fanActionProc.entryProfile = entry.profile
         fanActionProc.entryOpId = entry.opId
         fanActionProc.statusText = entry.status
@@ -504,7 +506,7 @@ Panel {
             opId: opId !== undefined ? opId : allocFanOpId()
         }
         if (targetProfile === fanProfile) fanCurveRevision = fanCurveRevision + 1
-        if (fanActionProc.running) {
+        if (fanActionProc.inFlight) {
             var q = fanCmdQueue.slice()
             q.push(entry)
             fanCmdQueue = q
@@ -1410,7 +1412,7 @@ Panel {
         gpuFanPoints: root.gpuFanPoints
         midFanPoints: root.midFanPoints
         sensors: root.sensors
-        fanBusy: fanActionProc.running
+        fanBusy: fanActionProc.inFlight
         profileReady: root.fanProfileLoaded
         fanError: root.fanError
         fanStatus: root.fanStatus
@@ -1482,7 +1484,7 @@ Panel {
         function finalize() {
             if (!exited || !outDone || !errDone) return
             var matchesActive = (targetProfile === root.fanProfile)
-            var staleDueToWrite = (readRevision !== root.fanCurveRevision) || fanActionProc.running || root.fanCmdQueue.length > 0
+            var staleDueToWrite = (readRevision !== root.fanCurveRevision) || fanActionProc.inFlight || root.fanCmdQueue.length > 0
             if (matchesActive && !staleDueToWrite) {
                 var err = Model.parseFanCurveError(outBuf, errBuf)
                 if (!err && exitCode !== 0) err = String(errBuf || "").trim() || ("Command exited with code " + exitCode)
@@ -1506,7 +1508,7 @@ Panel {
                     root.fanLoadError = ""
                 }
             }
-            if ((root.fanRefreshQueued || !matchesActive || (staleDueToWrite && !fanActionProc.running && root.fanCmdQueue.length === 0))) {
+            if ((root.fanRefreshQueued || !matchesActive || (staleDueToWrite && !fanActionProc.inFlight && root.fanCmdQueue.length === 0))) {
                 root.fanRefreshQueued = false
                 root.refreshFanCurves()
             }
@@ -1525,6 +1527,7 @@ Panel {
     }
     Process {
         id: fanActionProc
+        property bool inFlight: false
         property string entryProfile: ""
         property int entryOpId: -1
         property string statusText: ""
@@ -1573,7 +1576,9 @@ Panel {
                 root.startFanEntry(next)
                 return
             }
+            inFlight = false
             root.failedFanOpId = -1
+            root.fanCurveRevision = root.fanCurveRevision + 1
             root.refreshFanCurves()
         }
 

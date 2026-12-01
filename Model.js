@@ -438,8 +438,9 @@ function interpolateFanSpeed(points, temp) {
     return last.speed
 }
 
-// asusctl prints D-Bus failures ("Error: ...") and daemon/CLI mismatches
-// ("Version mismatch: ...") and still exits with code 0.
+// asusctl prints D-Bus failures ("Error: ...") and pre-dispatch diagnostics
+// ("Version mismatch: ...", "Could not get asusd version: ...") and still
+// exits with code 0.
 function parseFanCurveError(stdout, stderr) {
     var combined = (String(stderr || "") + "\n" + String(stdout || "")).split("\n")
     for (var i = 0; i < combined.length; i++) {
@@ -447,7 +448,7 @@ function parseFanCurveError(stdout, stderr) {
         if (line.indexOf("Error:") === 0) {
             return line.replace(/^Error:\s*(org\.freedesktop\.DBus\.Error\.Failed:\s*)?/, "").trim()
         }
-        if (line.indexOf("Version mismatch:") === 0) {
+        if (line.indexOf("Version mismatch:") === 0 || line.indexOf("Could not get asusd version:") === 0) {
             return line
         }
     }
@@ -455,12 +456,13 @@ function parseFanCurveError(stdout, stderr) {
 }
 
 // Maps profile name to asusd's ThrottlePolicy enum
-// (0=Balanced, 1=Performance, 2=Quiet, 3=LowPower).
+// (0=Balanced, 1=Performance, 2=Quiet, 3=LowPower, 4=Custom).
 function fanProfileId(profile) {
     if (profile === "Balanced") return 0
     if (profile === "Performance") return 1
     if (profile === "Quiet") return 2
     if (profile === "LowPower") return 3
+    if (profile === "Custom") return 4
     return -1
 }
 

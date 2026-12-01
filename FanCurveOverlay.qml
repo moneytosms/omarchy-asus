@@ -122,14 +122,14 @@ OverlayWindow {
     }
 
     function nudgeSelected(dTemp, dSpeed) {
-        if (!profileReady || draftPoints.length === 0) return
+        if (!profileReady || dragIndex >= 0 || draftPoints.length === 0) return
         var idx = Model.clamp(selectedIndex, 0, draftPoints.length - 1)
         var cur = draftPoints[idx]
         scheduleNudge(Model.moveFanPoint(draftPoints, idx, cur.temp + dTemp, cur.speed + dSpeed))
     }
 
     function stepPoint(idx, dTemp, dSpeed) {
-        if (!profileReady || idx < 0 || idx >= draftPoints.length) return
+        if (!profileReady || dragIndex >= 0 || idx < 0 || idx >= draftPoints.length) return
         selectedIndex = idx
         var cur = draftPoints[idx]
         scheduleNudge(Model.moveFanPoint(draftPoints, idx, cur.temp + dTemp, cur.speed + dSpeed))
@@ -413,6 +413,7 @@ OverlayWindow {
                     Button {
                         required property var modelData
                         readonly property bool isCurrent: overlay.activePresetId === modelData.id
+                        enabled: overlay.profileReady
                         text: overlay.tr("fan.preset." + modelData.id + ".label", modelData.label)
                         tooltipText: overlay.tr("fan.preset." + modelData.id + ".desc", modelData.desc)
                         fontSize: Style.font.bodySmall
@@ -473,6 +474,7 @@ OverlayWindow {
                     }
 
                     Button {
+                        enabled: overlay.profileReady
                         text: overlay.tr("fan.editor.enableNow", "Enable curve")
                         fontSize: Style.font.bodySmall
                         foreground: "#44cc44"
@@ -481,7 +483,10 @@ OverlayWindow {
                         verticalPadding: Style.space(5)
                         bordered: true
                         active: true
-                        onClicked: overlay.toggleFanRequested(overlay.selectedFan)
+                        onClicked: {
+                            overlay.flushPendingNudge()
+                            overlay.toggleFanRequested(overlay.selectedFan)
+                        }
                     }
                 }
             }

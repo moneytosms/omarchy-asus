@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Services.UPower
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -675,7 +676,7 @@ Panel {
                             label: "Panel Overdrive"
                             description: "Faster pixel response at high refresh"
                             checked: root.panelOverdrive
-                            foreground: root.bar.foreground; accent: Color.accent; fontFamily: root.bar.fontFamily
+                            foreground: root.bar.foreground; accent: Commons.Color.accent; fontFamily: root.bar.fontFamily
                             onClicked: root.togglePanelOverdrive()
                             // Toggle reports hover as a signal rather than a
                             // property, so the tooltip tracks it via a flag.
